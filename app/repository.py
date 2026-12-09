@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from dataclasses import replace
 from typing import Iterable, Optional
 
@@ -14,6 +15,8 @@ from .utils import ARCHIVE_EXTS, VIDEO_EXTS
 class Repository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
+        # 本地 LLM 队列与编辑器共享连接，后台提交必须等审阅事务完整结束。
+        self.db_lock = threading.RLock()
 
     def change_token(self) -> tuple[int, int]:
         """轻量检测本连接写入及其他连接提交，用于界面刷新失效判断。"""
@@ -452,7 +455,7 @@ class Repository:
         p.field_values = self.get_field_values(pid)
         return p
 
-    def save_project(self, p: Project) -> int:
+    def save_project(self, p: Project, *, commit: bool = True) -> int:
         cur = self.conn.cursor()
         if p.id is None:
             cur.execute(
@@ -473,8 +476,36 @@ class Repository:
             )
         self._set_tags(p.id, p.tags)
         self._set_field_values(p.id, p.field_values)
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return p.id  # type: ignore[return-value]
+
+    def save_project_with_suggestion_resolutions(
+        self, project: Project, resolutions: dict[int, str],
+    ) -> int:
+        """原子保存已有项目及本次编辑暂存的建议审阅决定。
+
+        打开编辑器后建议可能被新任务替代或由其他入口处理；此时拒绝整个
+        保存，避免重新激活旧建议或将其草稿值误写入项目。
+        """
+        if project.id is None:
+            raise ValueError("请先创建项目，再审阅建议")
+        if any(status not in ("applied", "rejected") for status in resolutions.values()):
+            raise ValueError("无效的建议审阅状态")
+        with self.db_lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if self.get_project(project.id) is None:
+                raise ValueError("项目已被删除，请关闭编辑窗口")
+            for sid, status in resolutions.items():
+                cur = self.conn.execute(
+                    "UPDATE project_field_suggestions SET status=?, "
+                    "resolved_at=datetime('now') "
+                    "WHERE id=? AND project_id=? AND status='pending'",
+                    (status, sid, project.id),
+                )
+                if cur.rowcount != 1:
+                    raise ValueError("建议已被更新或处理，请取消并重新打开编辑窗口获取最新建议")
+            return self.save_project(project, commit=False)
 
     def delete_project(self, pid: int) -> None:
         self.conn.execute("DELETE FROM projects WHERE id=?", (pid,))

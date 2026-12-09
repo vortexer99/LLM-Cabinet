@@ -99,6 +99,47 @@ logger = logging.getLogger("llm_cabinet.ui")
 class SearchMixin:
     """搜索框行为：补全、历史/收藏菜单、保存搜索"""
 
+    def _install_search_feedback(self, layout: QVBoxLayout) -> None:
+        """把错误留在输入框附近，避免长表达式参与主窗口最小宽度计算。"""
+        self.lbl_search_error = QLabel()
+        self.lbl_search_error.setObjectName("SearchErrorHint")
+        self.lbl_search_error.setTextFormat(Qt.PlainText)
+        self.lbl_search_error.setWordWrap(True)
+        self.lbl_search_error.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_search_error.setStyleSheet(f"color: {_current_palette().danger};")
+        self.lbl_search_error.hide()
+        layout.addWidget(self.lbl_search_error)
+
+    def _install_search_results_feedback(self, layout: QVBoxLayout) -> None:
+        """在项目区持续解释无效查询或零命中，并提供清除筛选入口。"""
+        self.search_results_feedback = QWidget()
+        self.search_results_feedback.setObjectName("SearchResultsFeedback")
+        row = QHBoxLayout(self.search_results_feedback)
+        row.setContentsMargins(0, 6, 0, 6)
+        self.lbl_search_results_feedback = QLabel()
+        self.lbl_search_results_feedback.setTextFormat(Qt.PlainText)
+        self.lbl_search_results_feedback.setWordWrap(True)
+        self.lbl_search_results_feedback.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        row.addWidget(self.lbl_search_results_feedback, 1)
+        self.btn_clear_search_filters = QPushButton("清除筛选")
+        self.btn_clear_search_filters.clicked.connect(lambda _checked=False: self._set_filter_query(None))
+        row.addWidget(self.btn_clear_search_filters)
+        self.search_results_feedback.hide()
+        layout.addWidget(self.search_results_feedback)
+
+    def _show_search_feedback(self, *, error: str = "", no_matches: bool = False) -> None:
+        """反馈不包含完整表达式，正文可换行且不会挤掉右侧预览。"""
+        self.lbl_search_error.setText(error)
+        self.lbl_search_error.setVisible(bool(error))
+        if error:
+            message = f"当前搜索表达式无效，仍显示上次有效结果（{self.proj_model.rowCount()} 个项目）。"
+        elif no_matches:
+            message = "没有匹配的项目。请调整搜索条件，或清除筛选查看全部项目。"
+        else:
+            message = ""
+        self.lbl_search_results_feedback.setText(message)
+        self.search_results_feedback.setVisible(bool(message))
+
     def _set_filter_query(self, node: SearchNode | None) -> None:
         """侧栏生成完整表达式，只刷新一次，不弹补全或留下防抖搜索。"""
         self._search_timer.stop()

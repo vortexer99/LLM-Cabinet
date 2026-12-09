@@ -278,7 +278,6 @@ def test_sample_llm_suggestions_in_project_dialog(tmp: Path, t: T) -> None:
             expected_status = dlg._suggestions[status_id].suggested_value
             dlg._apply_one(status_id)
             dlg._accept()
-            repo.save_project(dlg.project())
             _app().processEvents()
             updated = repo.get_project(pid)
             t.assert_eq(
@@ -294,7 +293,6 @@ def test_sample_llm_suggestions_in_project_dialog(tmp: Path, t: T) -> None:
             _app().processEvents()
             dlg2._reject_all()
             dlg2._accept()
-            repo.save_project(dlg2.project())
             win.tag_tree.filter_changed.emit("review", "")
             t.assert_true("sample review filter clears after resolving suggestions", "AI Team Workspace 方案" not in _titles(win))
             dlg2.deleteLater()

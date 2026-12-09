@@ -77,7 +77,7 @@ class ImportPlan:
 
 @dataclass
 class ImportOptions:
-    """批量导入选项。"""
+    """批量导入选项；存储模式仅作用于普通文件夹，ZIP 始终复制。"""
 
     storage_mode: Literal["link", "copy"] = "link"
     title_source: Literal["project_json", "folder_name"] = "project_json"
@@ -92,6 +92,13 @@ class ImportResult:
     project_id: int
     n_files: int = 0
     warnings: list[str] = dc_field(default_factory=list)
+
+
+def effective_import_storage_mode(
+    plan: ImportPlan, options: ImportOptions,
+) -> Literal["link", "copy"]:
+    """ZIP 的解包目录会在收尾时清理，包内文件必须复制进仓储。"""
+    return "copy" if plan.is_zip else options.storage_mode
 
 
 # =============================================================================
@@ -115,7 +122,7 @@ def scan_folders(folders: list[Path], repo: Repository) -> list[ImportPlan]:
         folder = Path(folder)
 
         # 检测 ZIP 文件
-        if folder.suffix.lower() == ".zip":
+        if folder.suffix.lower() == ".zip" and folder.is_file():
             try:
                 temp_dir, zip_path = _extract_zip_to_temp(folder)
                 plan = _scan_one(temp_dir, existing_field_names)
@@ -327,6 +334,7 @@ def copy_files_for_import(
     失败项跳过并记 ``warnings``。``is_cancelled()`` 为 True 时提前返回
     已处理完的部分（不抛异常，由调用方决定如何收尾）。
     """
+    storage_mode = effective_import_storage_mode(plan, options)
     pending_files, file_id_map = _collect_files_to_import(plan)
     pf_to_old_id = {id(pf): old_id for old_id, pf in file_id_map.items()}
 
@@ -336,7 +344,7 @@ def copy_files_for_import(
         if is_cancelled is not None and is_cancelled():
             break  # 已复制的部分照常返回，主线程决定收尾
         try:
-            if options.storage_mode == "copy":
+            if storage_mode == "copy":
                 snapshot = None if plan.is_zip else capture_storage_source(pf.src)
                 rel = library.import_copy(project_id, pf.src)
                 prepared.append((pf, rel, True, pf_to_old_id.get(id(pf)), snapshot))
@@ -449,7 +457,9 @@ def _build_project_from_plan(
     ):
         proj.title = proj_data["title"].strip()
     else:
-        proj.title = plan.folder.name
+        # ZIP 解包目录是随机临时名称，标题应沿用用户选择的原包名称。
+        source = getattr(plan, "_zip_path", plan.folder)
+        proj.title = source.stem if plan.is_zip else source.name
 
     # 顶层老系统字段（v3 schema 兼容兜底）：
     # v3 导出的 project.json 顶层 ``project.{author,date,source_url,rating}``
@@ -481,8 +491,8 @@ def _build_project_from_plan(
     if isinstance(desc, str):
         proj.description_md = desc
 
-    # storage_mode 由 options 决定，不取 project.json 里的（避免新机器路径失效）
-    proj.storage_mode = options.storage_mode
+    # ZIP 强制仓储复制，其余按选项；不取导出包内的存储模式。
+    proj.storage_mode = effective_import_storage_mode(plan, options)
 
     # 标签：复用已有，不存在则在 _set_tags 里自动创建（Repository 已有逻辑）
     raw_tags = pj.get("tags")

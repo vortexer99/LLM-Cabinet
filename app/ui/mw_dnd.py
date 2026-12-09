@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..models import FileItem, Project
+from ..models import FileItem, PendingFile, Project
 from ..repository import Repository
 from ..search import combine_and, field_term, parse_search
 from ..search_history import (
@@ -195,7 +195,6 @@ class DnDMixin:
 
     def _warn_if_deep_or_large(self, files: list) -> bool:
         """检查待导入文件是否过深或过多，弹确认对话框。返回 True 表示继续。"""
-        from ..models import PendingFile
         max_depth = 0
         for f in files:
             sf = f.subfolder if isinstance(f, PendingFile) else ""
@@ -275,27 +274,38 @@ class DnDMixin:
             if not paths:
                 return
 
-            # task #28 T3：检测 ZIP 文件 → 走项目包导入
-            zip_paths = [p for p in paths if Path(p).suffix.lower() == ".zip"]
+            from ..importer import split_paths_by_kind
+            dirs, plain_files = split_paths_by_kind(paths)
+            # ZIP 文件可恢复项目包；目录即使以 .zip 结尾也仍按目录处理。
+            zip_paths = [p for p in plain_files if p.suffix.lower() == ".zip"]
             if zip_paths:
-                # 有 ZIP 文件，弹确认让用户选择处理方式
-                from PySide6.QtWidgets import QMessageBox
+                loose_count = len(plain_files) - len(zip_paths)
+                message = (
+                    f"检测到 {len(zip_paths)} 个 ZIP 文件、{len(dirs)} 个普通文件夹"
+                    f"和 {loose_count} 个普通散文件。\n\n"
+                    "选择「导入项目包和文件夹」：ZIP 与普通文件夹分别导入为项目，"
+                    "ZIP 包内文件复制到仓储。"
+                )
+                if loose_count:
+                    message += f"{loose_count} 个普通散文件本次不导入。"
+                message += (
+                    "\n选择「按普通文件添加」：所有内容作为普通文件加入同一个新项目，"
+                    "展开普通文件夹，ZIP 原包作为文件添加。"
+                )
                 ans = ask_yes_no_cancel(
                     self, "检测到 ZIP 文件",
-                    f"检测到 {len(zip_paths)} 个 ZIP 文件。\n\n"
-                    "是导入为项目包，还是解压后作为普通文件夹处理？",
-                    yes="导入项目包", no="解压为文件夹",
+                    message, yes="导入项目包和文件夹", no="按普通文件添加",
                 )
                 if ans == "yes":  # 导入项目包
-                    self._run_batch_folder_import(zip_paths)
+                    self._run_batch_folder_import([
+                        Path(p) for p in paths if Path(p) in dirs or Path(p) in zip_paths
+                    ])
                     return
                 elif ans == "cancel":
                     return
-                # 否则继续作为文件夹处理（解压后）
+                # 普通文件添加保留 ZIP 原包，沿用下面的目录展开路径。
 
             # 分支：全是目录且 ≥ 2 个 → 走批量文件夹导入流程（task #10）
-            from ..importer import split_paths_by_kind
-            dirs, plain_files = split_paths_by_kind(paths)
             if dirs and not plain_files and len(dirs) >= 2:
                 self._handle_multi_folder_drop(dirs)
                 return
@@ -380,6 +390,7 @@ class DnDMixin:
         dlg = ImportDialog(
             plans, parent=self,
             recycle_source=self.repo.get_setting("storage_recycle_source", "0") == "1",
+            default_storage_mode=self.repo.get_setting("default_storage_mode", "link") or "link",
         )
         if dlg.exec() != QDialog.Accepted:
             cleanup_extracted_zips(plans)
@@ -512,7 +523,7 @@ class DnDMixin:
         self.proj_view.viewport().update()
 
 
-    def _expand_paths(self, paths: list) -> list:
+    def _expand_paths(self, paths: list) -> list[PendingFile]:
         """把混合路径展开为 [PendingFile, ...]。
 
         - 文件 → PendingFile(src=绝对路径, subfolder="")
@@ -520,7 +531,6 @@ class DnDMixin:
           例：拖入 myfolder/sub/a.txt → subfolder="myfolder/sub"
         - import_ignore_dotfiles 设置为 "1" 时，跳过 . 开头的文件和目录
         """
-        from ..models import PendingFile
         ignore_dot = self.repo.get_setting("import_ignore_dotfiles", "1") == "1"
         out: list[PendingFile] = []
         for raw in paths:
@@ -547,7 +557,7 @@ class DnDMixin:
         return out
 
 
-    def _drop_into_project(self, pid: int, files: list) -> None:
+    def _drop_into_project(self, pid: int, files: list[PendingFile]) -> None:
         if not files:
             return
         p = self.repo.get_project(pid)
@@ -555,9 +565,11 @@ class DnDMixin:
             return
         # 拖放也走"添加文件"对话框，统一存储方式询问语义
         default_mode = self.repo.get_setting("default_storage_mode", "link") or "link"
-        storage, _label = self._ask_storage_for_import(files, default_mode)
+        storage, label = self._ask_storage_for_import(files, default_mode)
         if storage is None:
             return  # 用户取消
+        if label:
+            files[0].label = label
         added = self._import_files(p, files, ask_label=False, storage=storage)
         self._select_project_by_id(pid)
         self._show_project(self.repo.get_project(pid))
@@ -569,7 +581,6 @@ class DnDMixin:
     def _drop_create_project(
         self, files: list, source_paths: list | None = None,
     ) -> None:
-        from ..models import PendingFile
         if not files:
             return
         # 默认标题：
@@ -594,10 +605,12 @@ class DnDMixin:
             return
         title = title.strip() or default_title
         default_mode = self.repo.get_setting("default_storage_mode", "link") or "link"
-        storage, _label = self._ask_storage_for_import(files, default_mode)
+        storage, label = self._ask_storage_for_import(files, default_mode)
         if storage is None:
             return  # 用户取消（不创建项目）
-        p = Project(title=title)
+        if label and isinstance(files[0], PendingFile):
+            files[0].label = label
+        p = Project(title=title, storage_mode=storage)
         pid = self.repo.save_project(p)
         p.id = pid
         added = self._import_files(p, files, ask_label=False, storage=storage)

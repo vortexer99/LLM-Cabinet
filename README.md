@@ -82,6 +82,9 @@ This is a **direction**, not a finished story — Cabinet today is already a usa
 
 ## Features
 
+- **Create your first project** from an empty library by choosing files, choosing a folder, or creating an empty project. The toolbar’s “添加文件” (Ctrl+I) also starts a project from files.
+- **Search feedback** keeps the preview in place for long queries. An invalid expression shows its error position and labels the previous results. When a search has no matches, click “清除筛选” to return to the library.
+
 - **Project sizes**: the list view's “项目体积” column shows cached file sizes. Right-click one or multiple projects → “更新项目体积” to total registered linked and managed files in a cancellable background task. Unregistered files and directory contents are excluded; repeated registrations count separately. Click the size header to sort by bytes while preserving selection and preview; unmeasured projects stay last in both directions. Incomplete results show known size and unavailable-file counts. Registration changes mark the cache as needing an update; external file edits require a manual update. Filtering never scans the disk for project sizes.
 - **File filters**: sidebar entries for “有视频” (has video), “有压缩包” (has archive), and “有外部链接文件” (has external linked files) use the same tree styling as tags. Click to select, click again to deselect, and select multiple entries without Ctrl. Right-click to match any/all conditions or clear them; Esc also clears this section. All conditions appear in the search box, combined with tags and keywords. Search supports `has:video`, `has:archive`, `has:external`, AND/OR/NOT, completion, and saved searches. External files are identified by their link storage mode, not a project's source URL; different files in a project may satisfy different conditions. “全库” clears the query and all filters. Matching uses registered files, including missing entries; legacy `other` records fall back to video/archive suffixes without reading files or changing records.
 - **Hidden projects**: right-click projects in either view → “隐藏项目”; multi-selection is supported. Open “隐藏项目” in the sidebar and choose “取消隐藏” to restore them. Normal browsing, search, favorites, and random browsing exclude hidden projects. Use `hidden:true` for hidden only, `hidden:false` for visible only, or `hidden:all` for both; `1/0` also work. Explicit hidden conditions follow the full AND/OR/NOT expression and can be combined with tags, file types, keywords, and saved searches. Clearing all filters returns to visible projects. The flag persists per library without changing files, favorites, or modification times; export and maintenance retain all records.
@@ -141,17 +144,18 @@ This is a **direction**, not a finished story — Cabinet today is already a usa
 - **Preview**: inline image / video / PDF preview; other types open with the system default app
 - **Drag & drop**: drop files/folders onto blank area to create a new project, onto a project card to attach to it; folder drops default to the folder name as the title. **Dropping multiple folders** lets you choose between "merge into one project" and "one project per folder"; the latter recognizes each folder's `project.json` and restores its metadata. Subdirectory structure is preserved as a virtual tree in the UI.
 - **File tree view**: files are organized in a collapsible tree by logical subfolder (`files.subfolder` in DB), decoupled from physical storage. Directories appear as 📁 nodes; tree view supports per-project column sorting, internal drag-and-drop reordering/moving, persistent empty folders, F2/Shift+F2 rename flows, and folder-level storage actions such as convert-to-library-copy, move, and reassociate missing files. Filename sorting uses natural numeric order (`1, 2, 10, 11, 20`) in both tree and flat views; folders also use natural order, while custom drag-and-drop order is preserved. Empty folders dropped in create 0-file projects; deep/large imports trigger a confirmation dialog.
+  In either project view, F2 opens the project editor. In the file list, F2 edits a file’s note or renames a logical folder. Shift+F2 renames the selected file on disk.
 - **LLM metadata assistant** (the headline feature)
   - Built-in adapters for DeepSeek / OpenAI / Google Gemini / xAI Grok
   - One-click field suggestions based on current metadata + your selected reference files (PDF / docx / xlsx / code / images …)
-  - Background serial queue with progress; suggestions go into a *pending review* flow — ✓ Apply / ✗ Reject per field, or accept/reject all
+  - Review suggestions individually or in bulk. Click “保存” to save the fields and review decisions together. Cancelling leaves the suggestions pending.
   - Per-field switch: disable LLM suggestion for a single field while still passing its current value to the model as context
 - **Project export / batch import**: one-click export from toolbar / right-click menu into a
   local directory containing `project.json` / `files.json` / `README.md` / `files/`. Choose
   whether to also copy the original files of link-mode (🔗) entries. The reverse: drop
   multiple project folders onto the bottom DropZone and choose "one project per folder" —
   each `project.json` is recognized and its metadata / fields / tags restored, closing the
-  export/import loop.
+  export/import loop. Importing a ZIP project package copies its contents into library storage. Folder imports start with the current library’s storage preference.
 - **Skill + CLI**: install [`skills/llm-cabinet`](skills/llm-cabinet/SKILL.md) in a client that supports skills and local command execution. Agents can search projects, update metadata, register files, and export projects without starting an MCP server. Each invocation selects its library explicitly; writes require `--write`. See the [setup and command guide](docs/skill.md) (Chinese).
 - **MCP Agent integration**: expose your library via [MCP](https://modelcontextprotocol.io/) so
   any compatible client (Claude Desktop / Cursor / Cline / Cherry Studio) can drive an agent

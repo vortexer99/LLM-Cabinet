@@ -23,13 +23,19 @@ from ..importer import FieldPolicy, ImportOptions, ImportPlan
 class ImportDialog(QDialog):
     """批量导入文件夹对话框。"""
 
-    def __init__(self, plans: list[ImportPlan], parent=None, *, recycle_source: bool = False):
+    def __init__(
+        self, plans: list[ImportPlan], parent=None, *,
+        recycle_source: bool = False, default_storage_mode: str = "link",
+    ):
         super().__init__(parent)
         self.setWindowTitle("批量导入文件夹")
         self.resize(720, 560)
 
         self._plans = plans
         self._recycle_source = recycle_source
+        self._default_storage_mode = default_storage_mode
+        self._zip_count = sum(plan.is_zip for plan in plans)
+        self._only_zip = bool(plans) and self._zip_count == len(plans)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 12)
@@ -40,7 +46,7 @@ class ImportDialog(QDialog):
             1 for p in plans if p.has_project_json and not p.parse_error
         )
         head = QLabel(
-            f"共 {len(plans)} 个文件夹将被导入为新项目；"
+            f"共 {len(plans)} 个文件夹或 ZIP 包将被导入为新项目；"
             f"其中 {n_recognized} 个识别到 project.json。"
         )
         head.setWordWrap(True)
@@ -73,8 +79,12 @@ class ImportDialog(QDialog):
     # ------------------------------------------------------------------ helpers
     def _populate_tree(self) -> None:
         for plan in self._plans:
-            parent = QTreeWidgetItem([plan.folder.name, plan.status_text])
-            parent.setToolTip(0, str(plan.folder))
+            source = getattr(plan, "_zip_path", plan.folder)
+            status = plan.status_text
+            if plan.is_zip:
+                status = "📦 ZIP：复制到仓储 · " + status
+            parent = QTreeWidgetItem([source.name, status])
+            parent.setToolTip(0, str(source))
             self.tree.addTopLevelItem(parent)
 
             if plan.has_project_json and plan.project_json:
@@ -125,10 +135,15 @@ class ImportDialog(QDialog):
 
         # 文件存储模式
         row1 = QHBoxLayout()
-        row1.addWidget(QLabel("文件存储模式："))
+        row1.addWidget(QLabel(
+            "普通文件夹存储：" if self._zip_count and not self._only_zip else "文件存储模式："
+        ))
         self._rb_link = QRadioButton("🔗 链接到原位置")
         self._rb_copy = QRadioButton("📦 复制到仓储")
-        self._rb_link.setChecked(True)
+        self._rb_copy.setChecked(self._only_zip or self._default_storage_mode == "copy")
+        self._rb_link.setChecked(not self._rb_copy.isChecked())
+        self._rb_link.setEnabled(not self._only_zip)
+        self._rb_copy.setEnabled(not self._only_zip)
         bg1 = QButtonGroup(self)
         bg1.addButton(self._rb_link)
         bg1.addButton(self._rb_copy)
@@ -137,9 +152,17 @@ class ImportDialog(QDialog):
         row1.addStretch(1)
         v.addLayout(row1)
 
-        link_hint = QLabel(
-            "  链接到原位置仅在原机器有效；跨机器请选「复制到仓储」。"
-        )
+        if self._only_zip:
+            hint = "ZIP 包内文件始终复制到仓储，原 ZIP 包保留；导入完成后清理解包临时目录。"
+        elif self._zip_count:
+            hint = (
+                "上述选择仅用于普通文件夹，默认沿用当前库设置。\n"
+                "ZIP 包内文件始终复制到仓储，原 ZIP 包保留；导入完成后清理解包临时目录。"
+            )
+        else:
+            hint = "默认沿用当前库设置。链接到原位置仅在原机器有效；跨机器请选「复制到仓储」。"
+        link_hint = QLabel(hint)
+        link_hint.setWordWrap(True)
         link_hint.setStyleSheet("color: gray; font-size: 11px;")
         v.addWidget(link_hint)
 
@@ -155,7 +178,7 @@ class ImportDialog(QDialog):
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("项目标题：    "))
         self._rb_title_pj = QRadioButton("沿用 project.json")
-        self._rb_title_folder = QRadioButton("文件夹名")
+        self._rb_title_folder = QRadioButton("文件夹名／ZIP 包名")
         self._rb_title_pj.setChecked(True)
         bg2 = QButtonGroup(self)
         bg2.addButton(self._rb_title_pj)
@@ -165,7 +188,7 @@ class ImportDialog(QDialog):
         row2.addStretch(1)
         v.addLayout(row2)
         title_hint = QLabel(
-            "  「沿用 project.json」时若无配置，自动 fallback 到文件夹名。"
+            "  「沿用 project.json」时若无标题，自动使用文件夹名或 ZIP 包名。"
         )
         title_hint.setStyleSheet("color: gray; font-size: 11px;")
         v.addWidget(title_hint)

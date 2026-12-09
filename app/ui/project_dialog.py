@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import logging
+from copy import deepcopy
 from typing import Optional
 
 from PySide6.QtCore import QDate, Qt, Signal
@@ -132,8 +134,10 @@ class ProjectDialog(QDialog):
         self.setWindowTitle("项目元数据")
         self.resize(620, 720)
 
-        self._project = project or Project()
+        # 对话框内的修改是草稿；取消或启动 LLM 均不能污染调用方的项目对象。
+        self._project = deepcopy(project) if project is not None else Project()
         self._repo = repo
+        self._suggestion_resolutions: dict[int, str] = {}
         # 新建模式 = 还没存进 db（id 为 None）：此时项目内没有任何文件、也没历史
         # 数据可参考，弹 LLM 建议得到的就是空内容，意义不大。按 TODO M1 决策：
         # 整块「✨ LLM 建议 / 全部接受 / 全部驳回」操作条直接隐藏，并在表单底部加一
@@ -242,6 +246,8 @@ class ProjectDialog(QDialog):
         scroll.setWidget(body)
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("保存")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
         bb.accepted.connect(self._accept)
         bb.rejected.connect(self.reject)
 
@@ -358,7 +364,7 @@ class ProjectDialog(QDialog):
         f, w, sug_w = self._editors[fid]
         self._set_editor_value(f, w, sug.suggested_value)
         if sug.id is not None:
-            self._repo.resolve_suggestion(sug.id, "applied")
+            self._suggestion_resolutions[sug.id] = "applied"
         self._dismiss_suggestion_ui(fid)
 
     def _reject_one(self, fid: Optional[int]) -> None:
@@ -366,7 +372,7 @@ class ProjectDialog(QDialog):
             return
         sug = self._suggestions[fid]
         if sug.id is not None:
-            self._repo.resolve_suggestion(sug.id, "rejected")
+            self._suggestion_resolutions[sug.id] = "rejected"
         self._dismiss_suggestion_ui(fid)
 
     def _dismiss_suggestion_ui(self, fid: int) -> None:
@@ -407,12 +413,26 @@ class ProjectDialog(QDialog):
             self.accept()
             return
 
+        draft = deepcopy(self._project)
         for fid, (f, w, _sw) in self._editors.items():
             v = self._read_editor(f, w)
             if f.is_title and not (v or "").strip():
                 warn(self, "提示", "标题不能为空")
                 return
-            self._repo.set_field_value_on_project(self._project, f, v)
+            self._repo.set_field_value_on_project(draft, f, v)
+
+        # 编辑已有项目时，字段值与建议审阅状态必须同一事务提交。
+        # 保存失败保留窗口和草稿，让用户可以重试或取消。
+        if not self._is_new_project:
+            try:
+                self._repo.save_project_with_suggestion_resolutions(
+                    draft, self._suggestion_resolutions,
+                )
+            except Exception as exc:
+                logging.exception("保存项目元数据及建议审阅状态失败")
+                warn(self, "保存失败", str(exc))
+                return
+        self._project = draft
 
         self.accept()
 

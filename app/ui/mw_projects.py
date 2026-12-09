@@ -389,12 +389,16 @@ class ProjectsMixin:
             parsed = parse_search(keyword)
             if not parsed.ok:
                 err = parsed.error
-                msg = f"搜索语法错误：{err.message}（位置 {err.position + 1}）" if err else "搜索语法错误"
+                leading_space = len(self.search_box.text()) - len(self.search_box.text().lstrip())
+                msg = f"搜索语法错误：{err.message}（位置 {leading_space + err.position + 1}）" if err else "搜索语法错误"
                 self.search_box.setStyleSheet(
                     f"QLineEdit#SearchBox {{ color: {_current_palette().danger}; }}"
                 )
                 self.search_box.setToolTip(msg)
                 self.statusBar().showMessage(msg, 5000)
+                self.lbl_filter_title.setText("上次有效搜索结果")
+                self.empty_library_panel.hide()
+                self._show_search_feedback(error=msg)
                 self.btn_random_project.setEnabled(False)
                 return
             query_ast = parsed.ast
@@ -405,6 +409,9 @@ class ProjectsMixin:
         self._sync_sidebar_query(query_ast)
         kind, value = self._current_filter_kind, self._current_filter_value
         projects = self.repo.list_projects_query(query_ast)
+        self.empty_library_panel.setVisible(
+            not keyword and not projects and self.repo.count_projects_total() == 0
+        )
         title_text = {"favorite": "★ 收藏项目", "untagged": "未分类", "review": "⚡ 待审阅 LLM 建议",
                       "mcp": "🤖 未读MCP修改", "hidden": "隐藏项目", "tag": f"#{value}",
                       "tag_prefix": f"📁 {value} / *", "not_tag": f"不包含 #{value}",
@@ -414,9 +421,10 @@ class ProjectsMixin:
         if type_summary:
             title_text = f"{title_text} · {type_summary}"
         if keyword:
-            title_text = f"{title_text} · 搜索「{keyword}」"
             self._record_search_history(keyword)
         self.lbl_filter_title.setText(title_text)
+        self.lbl_filter_title.setToolTip(keyword)
+        self._show_search_feedback(no_matches=bool(keyword) and not projects)
 
         # 封面只在卡片绘制时按需读取；列表模式和屏幕外项目不产生图片 I/O。
         file_counts = self.repo.count_files_by_project([p.id for p in projects if p.id is not None])
@@ -948,7 +956,7 @@ class ProjectsMixin:
         dlg = LLMSuggestDialog(project.title, files, cfg, fields, parent=edit_dlg)
         if dlg.exec() != QDialog.Accepted:
             return
-        # 执行 → 入队 + 关闭项目编辑对话框（不保存当前修改）
+        # 执行 → 入队 + 关闭项目编辑对话框；字段草稿和暂存审阅决定均不保存。
         self._enqueue_meta_suggest(
             project, dlg.ref_file_ids, dlg.user_note, dlg.target_field_ids,
         )
@@ -1034,11 +1042,11 @@ class ProjectsMixin:
             lambda d=dlg, pp=p: self._launch_llm_from_dialog(d, pp)
         )
         if dlg.exec() == ProjectDialog.Accepted:
-            self.repo.save_project(dlg.project())
+            # 已由对话框将字段草稿与建议审阅状态一起提交。
             self.refresh_projects()
             self._select_project_by_id(p.id)  # type: ignore[arg-type]
         else:
-            # 即便用户 Cancel，建议状态可能已被独立修改（applied/rejected）→ 也刷新
+            # 取消不提交草稿；后台 LLM 仍可能更新建议，因此刷新列表。
             self.refresh_projects()
 
 
@@ -1395,7 +1403,7 @@ class ProjectsMixin:
             menu.addAction("🗑  删除", self.action_delete_project)
         else:
             # 单选菜单
-            menu.addAction("✎  编辑…", self.action_edit_project)
+            menu.addAction("✎  编辑项目…\tF2", self.action_edit_project)
             menu.addSeparator()
             menu.addAction("✨  LLM 元数据建议…", self.action_llm_suggest_for_project)
             menu.addSeparator()

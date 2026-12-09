@@ -92,8 +92,7 @@ class FirstRunBanner(QFrame):
         outer.setSpacing(6)
 
         head = QHBoxLayout()
-        ttl = QLabel("🎉 <b>新库已创建！下一步可以…</b>")
-        ttl.setTextFormat(Qt.RichText)
+        ttl = QLabel("自定义项目字段（可选）")
         head.addWidget(ttl)
         head.addStretch(1)
         b_dismiss = QPushButton("不再显示 ✕")
@@ -113,10 +112,6 @@ class FirstRunBanner(QFrame):
         b_fields.setToolTip("自己手动加几个字段")
         b_fields.clicked.connect(self.open_settings_fields_requested)
         actions.addWidget(b_fields)
-        # 不再写死 color，让 #FirstRunBanner QLabel 选择器统一接管文字颜色
-        # （在 _apply_palette_styles() 里随主题切换）
-        hint = QLabel("或者把第一份资料拖到下方 DropZone 试试")
-        actions.addWidget(hint)
         actions.addStretch(1)
         outer.addLayout(actions)
 

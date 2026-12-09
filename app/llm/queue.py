@@ -40,8 +40,7 @@ class LLMTaskQueue(QObject):
         self._q: "queue.Queue[int]" = queue.Queue()
         self._stop = threading.Event()
         self._worker: Optional[threading.Thread] = None
-        # 保护 sqlite 连接的锁（sqlite3 默认不支持多线程同一连接）
-        self._db_lock = threading.RLock()
+        self._db_lock = repo.db_lock
 
     def start(self) -> None:
         if self._worker and self._worker.is_alive():
@@ -77,7 +76,8 @@ class LLMTaskQueue(QObject):
         """target_field_ids：本次任务真正向 LLM 征求建议的字段 id 列表。
         None 表示按字段定义里的 suggest_enabled 取（旧行为）。
         """
-        cfg = self._get_config()
+        with self._db_lock:
+            cfg = self._get_config()
         active = cfg.active()
         if active is None or not active.api_key:
             raise RuntimeError("尚未配置 API Key（请在 设置 → API 中填写）")
@@ -161,7 +161,8 @@ class LLMTaskQueue(QObject):
         self.task_changed.emit(tid)
 
         # 拼接 messages
-        cfg = self._get_config()
+        with self._db_lock:
+            cfg = self._get_config()
         pcfg: ProviderConfig | None = cfg.providers.get(task.provider)
         if pcfg is None or not pcfg.api_key:
             with self._db_lock:

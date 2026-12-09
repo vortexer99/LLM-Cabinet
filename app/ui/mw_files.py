@@ -868,9 +868,24 @@ class FilesPanelMixin:
             self.tbl_files.header().setSortIndicator(col, order)
 
 
+    def action_create_project_from_files(self) -> None:
+        """从文件选择器复用拖入新建区的项目导入流程。"""
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择要加入新项目的文件")
+        if paths:
+            self._on_dropzone_dropped(paths)
+
+    def action_create_project_from_folder(self) -> None:
+        """以所选目录为项目，保留子目录结构。"""
+        folder = QFileDialog.getExistingDirectory(self, "选择要加入新项目的文件夹")
+        if folder:
+            self._on_dropzone_dropped([folder])
+
     def action_add_files(self) -> None:
         if self._current_project_id is None:
-            info(self, "提示", "请先选择或新建一个项目")
+            if self.repo.count_projects_total() == 0:
+                self.action_create_project_from_files()
+            else:
+                info(self, "提示", "请先选择或新建一个项目")
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "添加文件")
         if not paths:
@@ -892,18 +907,13 @@ class FilesPanelMixin:
 
         # 说明已经在第一个对话框里填了（单文件场景），不再弹第二次
         from ..models import PendingFile
-        pending = [PendingFile(src=Path(p).resolve(), subfolder=target_subfolder)
-                   for p in paths]
+        pending = [
+            PendingFile(src=Path(path).resolve(), subfolder=target_subfolder, label=ask_label_text or "")
+            for path in paths
+        ]
         added = self._import_files(
             p, pending, ask_label=False, storage=storage,
         )
-        # 若对话框里填了说明（仅单文件路径），写到新增的最后一个文件
-        if added and ask_label_text:
-            files = self.repo.list_files(p.id)  # type: ignore[arg-type]
-            if files:
-                last = files[-1]
-                last.label = ask_label_text
-                self.repo.update_file(last)
         if added:
             self._show_project(self.repo.get_project(p.id))  # type: ignore[arg-type]
 
@@ -1010,6 +1020,7 @@ class FilesPanelMixin:
             try:
                 candidate = self._import_one(
                     project, src, ask_label=ask_label, storage=storage, subfolder=subfolder,
+                    label=item.label if isinstance(item, PendingFile) else "",
                 )
                 if candidate is not None:
                     cleanup_candidates.append(candidate)
@@ -1036,6 +1047,7 @@ class FilesPanelMixin:
         ask_label: bool = False,
         storage: str | None = None,
         subfolder: str = "",
+        label: str = "",
     ) -> tuple[SourceSnapshot, str, int] | None:
         src_path = Path(src)
         if not src_path.exists():
@@ -1050,14 +1062,14 @@ class FilesPanelMixin:
             rel = self.library.import_copy(p.id, src_path)  # type: ignore[arg-type]
             f = FileItem(
                 project_id=p.id,  # type: ignore[arg-type]
-                path=rel, is_relative=True, label="",
+                path=rel, is_relative=True, label=label,
                 kind=detect_kind(src_path), ord=10_000,
                 subfolder=subfolder,
             )
         else:
             f = FileItem(
                 project_id=p.id,  # type: ignore[arg-type]
-                path=str(src_path.resolve()), is_relative=False, label="",
+                path=str(src_path.resolve()), is_relative=False, label=label,
                 kind=detect_kind(src_path), ord=10_000,
                 subfolder=subfolder,
             )
@@ -2053,7 +2065,7 @@ class FilesPanelMixin:
 
 
     def action_rename_file(self) -> None:
-        """task #31a T4：F2 重命名文件（label）。"""
+        """在对话框里编辑文件说明，也适用于已隐藏说明列的视图。"""
         item = self.tbl_files.currentItem()
         if item is not None and item.data(0, Qt.UserRole) is not None and item.data(0, Qt.UserRole) < 0:
             self.action_rename_subfolder()
@@ -2068,8 +2080,8 @@ class FilesPanelMixin:
 
         from PySide6.QtWidgets import QInputDialog
         name, ok = QInputDialog.getText(
-            self, "重命名文件",
-            "请输入新的说明（label）：",
+            self, "编辑文件说明",
+            "文件说明：",
             text=f.label or "",
         )
         if not ok:
@@ -2078,7 +2090,7 @@ class FilesPanelMixin:
         f.label = name.strip()
         self.repo.update_file(f)
         self._refresh_files_table()
-        self.statusBar().showMessage(f"已重命名为「{f.label}」", 4000)
+        self.statusBar().showMessage("已更新文件说明", 4000)
 
 
     def action_rename_physical_file(self) -> None:
@@ -2369,7 +2381,7 @@ class FilesPanelMixin:
             )
             menu = QMenu(self)
             menu.addAction("📁  在此文件夹下新建子文件夹", self.action_new_subfolder)
-            menu.addAction("✏️  重命名文件夹", self.action_rename_subfolder)
+            menu.addAction("✏️  重命名项目内文件夹…\tF2", self.action_rename_subfolder)
             act_del_empty = menu.addAction("🗑  删除空文件夹", self.action_delete_empty_subfolder)
             act_del_empty.setEnabled(is_empty)
             menu.addSeparator()
@@ -2407,8 +2419,8 @@ class FilesPanelMixin:
         menu.addAction("🔗  替换链接目标...", self.action_replace_link_target)
         menu.addSeparator()
         # task #31a T4: F2 重命名
-        menu.addAction("✏️  重命名", self.action_rename_file)
-        menu.addAction("✏️  重命名物理文件", self.action_rename_physical_file)
+        menu.addAction("✏️  编辑文件说明\tF2", self._files_f2_rename)
+        menu.addAction("✏️  重命名磁盘文件…\tShift+F2", self.action_rename_physical_file)
         menu.addSeparator()
         menu.addAction("🗑  移除", self.action_delete_files)
         menu.exec(self.tbl_files.viewport().mapToGlobal(pos))
@@ -2420,7 +2432,12 @@ class FilesPanelMixin:
         if item is None:
             return
         fid = item.data(0, Qt.UserRole)
-        if fid is not None and fid < 0:
+        if fid is None:
+            return
+        if fid < 0:
             self.action_rename_subfolder()
+        elif self.tbl_files.isColumnHidden(1) or not item.flags() & Qt.ItemIsEditable:
+            self.action_rename_file()
         else:
+            self.tbl_files.setCurrentItem(item, 1)
             self.tbl_files.editItem(item, 1)

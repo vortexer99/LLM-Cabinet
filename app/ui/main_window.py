@@ -256,7 +256,9 @@ class MainWindow(
 
         tb.addAction(make_action("＋", "新建项目", self.action_new_project, "Ctrl+N"))
         tb.addAction(make_action("📥", "添加文件", self.action_add_files, "Ctrl+I"))
-        tb.addAction(make_action("✎", "编辑项目", self.action_edit_project, "F2"))
+        edit_project = make_action("✎", "编辑项目", self.action_edit_project)
+        edit_project.setToolTip("编辑项目（项目列表中按 F2）")
+        tb.addAction(edit_project)
         tb.addAction(make_action("🗑", "删除项目", self.action_delete_project))
         tb.addAction(make_action("📤", "导出项目", self.action_export_project))
 
@@ -382,8 +384,9 @@ class MainWindow(
         info_row.setContentsMargins(0, 0, 0, 0)
         self.lbl_filter_title = QLabel("全部项目")
         self.lbl_filter_title.setProperty("h2", True)
-        info_row.addWidget(self.lbl_filter_title)
-        info_row.addStretch(1)
+        self.lbl_filter_title.setTextFormat(Qt.PlainText)
+        self.lbl_filter_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        info_row.addWidget(self.lbl_filter_title, 1)
         self.lbl_count = QLabel("")
         self.lbl_count.setProperty("muted", True)
         info_row.addWidget(self.lbl_count)
@@ -478,16 +481,38 @@ class MainWindow(
         cl.setContentsMargins(10, 10, 10, 10)
         cl.setSpacing(8)
         cl.addLayout(top_row)
+        self._install_search_feedback(cl)
         cl.addLayout(info_row)
 
-        # 首次进入引导横幅（task #15 T2）
+        # 空库始终有可操作的入口；首次字段提示可独立关闭。
+        self.empty_library_panel = QWidget()
+        empty_layout = QVBoxLayout(self.empty_library_panel)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel("创建第一个项目")
+        heading.setProperty("h2", True)
+        empty_layout.addWidget(heading)
+        create_actions = QHBoxLayout()
+        from_files = QPushButton("选择文件…")
+        from_files.setProperty("primary", True)
+        from_files.clicked.connect(self.action_create_project_from_files)
+        create_actions.addWidget(from_files)
+        from_folder = QPushButton("选择文件夹…")
+        from_folder.clicked.connect(self.action_create_project_from_folder)
+        create_actions.addWidget(from_folder)
+        empty_project = QPushButton("创建空项目…")
+        empty_project.clicked.connect(self.action_new_project)
+        create_actions.addWidget(empty_project)
+        create_actions.addStretch(1)
+        empty_layout.addLayout(create_actions)
         from .first_run_banner import FirstRunBanner
         self.first_run_banner = FirstRunBanner.install(
-            cl, self.repo,
+            empty_layout, self.repo,
             on_run_wizard=self._tools_open_wizards,
             on_open_settings_fields=self.action_open_settings_fields,
         )
+        cl.addWidget(self.empty_library_panel)
 
+        self._install_search_results_feedback(cl)
         cl.addWidget(self.view_stack, 1)
         cl.addWidget(self.drop_zone)
 
@@ -544,10 +569,15 @@ class MainWindow(
             sc = QShortcut(QKeySequence(Qt.Key_Delete), w)
             sc.setContext(Qt.WidgetShortcut)
             sc.activated.connect(slot)
-        # F2 重命名（task #41 T4：从全局 eventFilter 改为控件级快捷键）
-        sc_f2 = QShortcut(QKeySequence(Qt.Key_F2), self.tbl_files)
-        sc_f2.setContext(Qt.WidgetShortcut)
-        sc_f2.activated.connect(self._files_f2_rename)
+        # 只有焦点所在的视图响应 F2，单元格中的编辑器可自行处理按键。
+        for view, edit in (
+            (self.proj_view, self.action_edit_project),
+            (self.proj_table, self.action_edit_project),
+            (self.tbl_files, self._files_f2_rename),
+        ):
+            shortcut = QShortcut(QKeySequence(Qt.Key_F2), view)
+            shortcut.setContext(Qt.WidgetShortcut)
+            shortcut.activated.connect(edit)
         sc_sf2 = QShortcut(QKeySequence("Shift+F2"), self.tbl_files)
         sc_sf2.setContext(Qt.WidgetShortcut)
         sc_sf2.activated.connect(self.action_rename_physical_file)
