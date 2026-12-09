@@ -118,6 +118,7 @@ class PendingFile:
     subfolder: str = "" # 逻辑子路径，如 "ML/NLP"；"" = 顶层
     label: str = ""     # task #28：文件标签
     origin: str = "user"  # task #28：文件来源（user/generated）
+    copy_name: str = ""   # 导出包清单中的原文件名，恢复仓储副本时使用
 
 
 @dataclass

@@ -67,6 +67,25 @@ class FileErrorDetailsTests(unittest.TestCase):
         self.assertEqual(self.info.call_count, 1)
         return self.info.call_args.kwargs["detailed"]
 
+    def test_open_and_reveal_report_missing_file_and_launcher_errors(self):
+        for reveal, launcher in ((True, "reveal_in_explorer"), (False, "open_with_default_app")):
+            file = self.file(f"offline-{reveal}.txt", exists=False)
+            path = Path(file.path)
+            with self.subTest(reveal=reveal), patch.object(self.win, "_current_file_row_id", return_value=file.id), patch.object(
+                self.win, "_resolve", return_value=path, create=True
+            ), patch(f"app.ui.mw_files.{launcher}", side_effect=OSError("模拟启动失败")) as launch:
+                with self.assertLogs("llm_cabinet.ui"):
+                    self.win._launch_current_file(reveal=reveal)
+                launch.assert_not_called()
+                self.assertIn("重关联", self.warn.call_args.args[2])
+                self.assertIn(str(path), self.warn.call_args.kwargs["detailed"])
+                self.assertIn("FileNotFoundError", self.warn.call_args.kwargs["detailed"])
+                path.touch()
+                with self.assertLogs("llm_cabinet.ui"):
+                    self.win._launch_current_file(reveal=reveal)
+                launch.assert_called_once_with(path)
+                self.assertIn("模拟启动失败", self.warn.call_args.kwargs["detailed"])
+
     def assert_file_detail(self, detail: str, file: FileItem, target: Path):
         for value in (f"文件 ID：{file.id}", file.label, file.path, str(target), "失败阶段：", "异常："):
             self.assertIn(value, detail)
@@ -182,6 +201,106 @@ class FileErrorDetailsTests(unittest.TestCase):
         self.assertIsNone(self.details())
         self.assertIn("已取消：3 个未处理", self.info.call_args.args[2])
         self.assertNotIn("失败", self.info.call_args.args[2])
+
+    def test_move_to_original_directory_is_noop_for_link_and_storage(self):
+        for stored in (False, True):
+            with self.subTest(stored=stored):
+                file = self.file(f"unchanged-{stored}.txt")
+                if stored:
+                    file.path = self.win.library.import_copy(file.project_id, Path(file.path))
+                    file.is_relative = True
+                    self.win.repo.update_file(file)
+                source = self.win.library.resolve(file.path, file.is_relative)
+                before = self.win.repo.get_file(file.id)
+                content = source.read_bytes()
+                self.info.reset_mock()
+                with patch("app.ui.mw_files.QFileDialog.getExistingDirectory", return_value=str(source.parent)), patch.object(
+                    self.win.repo, "update_file", wraps=self.win.repo.update_file,
+                ) as update:
+                    self.win._move_files_to_location([file])
+                self.assertEqual(self.win.repo.get_file(file.id), before)
+                update.assert_not_called()
+                self.assertEqual(source.read_bytes(), content)
+                self.assertFalse(source.with_name(f"{source.stem}_1{source.suffix}").exists())
+                self.assertIn("已移动：0 个", self.info.call_args.args[2])
+                self.assertIn("已在目标目录，未移动：1 个", self.info.call_args.args[2])
+                self.assertIsNone(self.details())
+
+    def test_move_same_directory_with_different_path_casing_is_noop(self):
+        file = self.file("MixedCase-Source.txt")
+        source = Path(file.path)
+        alternate_source = source.with_name(source.name.swapcase())
+        if not alternate_source.exists():
+            self.skipTest("当前文件系统区分大小写，大小写别名不指向同一文件")
+        file.path = str(alternate_source)
+        self.win.repo.update_file(file)
+        before = self.win.repo.get_file(file.id)
+        with patch("app.ui.mw_files.QFileDialog.getExistingDirectory", return_value=str(source.parent).swapcase()):
+            self.win._move_files_to_location([file])
+        self.assertEqual(self.win.repo.get_file(file.id), before)
+        self.assertEqual(source.read_text(encoding="utf-8"), "MixedCase-Source.txt")
+        self.assertEqual(len(list(source.parent.glob("MixedCase-Source*"))), 1)
+        self.assertIn("已在目标目录，未移动：1 个", self.info.call_args.args[2])
+
+    def test_move_distinct_same_name_keeps_automatic_numbering(self):
+        source = self.file("collision.txt")
+        occupied = self.target / "collision.txt"
+        occupied.write_text("已有不同文件", encoding="utf-8")
+        self.win._move_files_to_location([source])
+        moved = self.target / "collision_1.txt"
+        self.assertEqual(occupied.read_text(encoding="utf-8"), "已有不同文件")
+        self.assertEqual(moved.read_text(encoding="utf-8"), "collision.txt")
+        self.assertEqual(self.win.repo.get_file(source.id).path, str(moved.resolve()))
+        self.assertFalse(Path(source.path).exists())
+        self.assertIn("已移动：1 个", self.info.call_args.args[2])
+
+    def test_move_distinct_case_collision_uses_filesystem_rules(self):
+        source = self.file("case-collision.txt")
+        occupied = self.target / "CASE-COLLISION.TXT"
+        occupied.write_text("大小写同名但不同文件", encoding="utf-8")
+        target_conflicts = (self.target / "case-collision.txt").exists()
+        self.win._move_files_to_location([source])
+        moved = self.target / ("case-collision_1.txt" if target_conflicts else "case-collision.txt")
+        self.assertEqual(occupied.read_text(encoding="utf-8"), "大小写同名但不同文件")
+        self.assertEqual(moved.read_text(encoding="utf-8"), "case-collision.txt")
+        self.assertEqual(self.win.repo.get_file(source.id).path, str(moved.resolve()))
+        self.assertIn("已移动：1 个", self.info.call_args.args[2])
+
+    def test_move_mixed_noop_and_success_counts_separately(self):
+        file = self.file("move-success.txt")
+        already_there = self.target / "already-there.txt"
+        already_there.write_text("目标原文件", encoding="utf-8")
+        fid = self.win.repo.add_file(FileItem(project_id=self.win.pid, path=str(already_there)))
+        unchanged = self.win.repo.get_file(fid)
+        self.win._move_files_to_location([unchanged, file])
+        self.assertEqual(self.win.repo.get_file(fid), unchanged)
+        self.assertEqual(already_there.read_text(encoding="utf-8"), "目标原文件")
+        self.assertTrue((self.target / "move-success.txt").is_file())
+        message = self.info.call_args.args[2]
+        self.assertIn("已移动：1 个", message)
+        self.assertIn("已在目标目录，未移动：1 个", message)
+        self.assertNotIn("失败", message)
+
+    def test_move_cancelled_after_noop_does_not_count_skip_as_unprocessed(self):
+        first, second = self.file("cancel-skip.txt"), self.file("cancel-unprocessed.txt")
+
+        def cancelled_after_first(_parent, _title, _label, worker, *, on_done, on_error):
+            checks = iter((False, True, True))
+            on_done(worker(lambda *_: None, lambda: next(checks, True)))
+
+        with patch("app.ui.mw_files.QFileDialog.getExistingDirectory", return_value=str(self.root)), patch(
+            "app.ui.mw_files.run_with_progress", side_effect=cancelled_after_first,
+        ):
+            self.win._move_files_to_location([first, second])
+        self.assertEqual(self.win.repo.get_file(first.id), first)
+        self.assertEqual(self.win.repo.get_file(second.id), second)
+        self.assertTrue(Path(first.path).is_file())
+        self.assertTrue(Path(second.path).is_file())
+        message = self.info.call_args.args[2]
+        self.assertIn("已移动：0 个", message)
+        self.assertIn("已在目标目录，未移动：1 个", message)
+        self.assertIn("已取消：1 个未处理", message)
+        self.assertNotIn("失败", message)
 
     def test_rename_db_failure_reports_actual_location(self):
         file = self.file("rename-before.txt")

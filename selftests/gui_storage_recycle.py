@@ -61,7 +61,7 @@ def _source(root: Path, name: str) -> Path:
     return path
 
 
-def _run_sync(_parent, _title, _label, worker, *, on_done, on_error) -> None:
+def _run_sync(_parent, _title, _label, worker, *, on_done, on_error, on_cancel=None) -> None:
     """只替换线程调度，仍执行真实复制及主线程落库回调。"""
     on_done(worker(lambda *_args: None, lambda: False))
 

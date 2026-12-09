@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QSplitter
 from selftests._common import T
 from app.db import connect
 from app.library import Library
+from app.models import FileItem, Project
 from app.repository import Repository
 from app.ui.main_window import MainWindow
 
@@ -190,6 +191,71 @@ def test_invalid_settings(root: Path, t: T) -> None:
             _assert_sizes(t, f"损坏设置{raw}回退默认", win, default)
 
 
+def test_file_browser_layout(root: Path, t: T) -> None:
+    """真实工具栏点击、换项目、重启、弹出和还原，各状态均用临时库。"""
+    with _window(root) as (win, repo):
+        win.resize(1200, 800)
+        win._main_splitter.setSizes([180, 610, 400])
+        win._right_v_split.setSizes([400, 300])
+        ids = []
+        for title in ("甲项目", "乙项目"):
+            pid = repo.save_project(Project(title=title))
+            ids.append(pid)
+            for i in range(10):
+                path = root / f"{title}-{i}.txt"
+                path.write_text(title, encoding="utf-8")
+                repo.add_file(FileItem(project_id=pid, path=str(path)))
+        win.refresh_projects()
+        _events()
+        original = _sizes(win)
+        viewport = win.tbl_files.viewport()
+        width, height = viewport.width(), viewport.height()
+        button = win.file_browser_action.associatedObjects()[0].widgetForAction(win.file_browser_action)
+        QTest.mouseClick(button, Qt.LeftButton)
+        _events()
+        expanded = _sizes(win)
+        t.assert_true("文件列表实际变宽", viewport.width() > width + 80)
+        t.assert_true("文件列表实际变高", viewport.height() > height)
+        t.assert_true("项目、预览仍然可用", win.proj_view.isVisible() and win.preview.isVisible() and expanded[1][0] > 0)
+        for pid in ids:
+            win._select_project_by_id(pid)
+            _events()
+            t.assert_eq("右侧显示所选项目的文件", win.tbl_files.topLevelItemCount(), 10)
+            _assert_sizes(t, "切换项目保留文件浏览布局", win, expanded)
+        win._detach_files_panel()
+        t.assert_true("独立文件窗口期间禁用主窗放大", not win.file_browser_action.isEnabled())
+        win._attach_files_panel()
+        _events()
+        _assert_sizes(t, "收回后仍在放大布局", win, expanded)
+    with _window(root) as (win, _repo):
+        _assert_sizes(t, "重开后保留文件浏览布局", win, expanded)
+        t.assert_eq("重开时可还原布局", win.file_browser_action.text(), "还原布局")
+        win.file_browser_action.trigger()
+        _events()
+        _assert_sizes(t, "还原原先的栏宽和比例", win, original)
+    with _window(root) as (win, _repo):
+        t.assert_eq("恢复后重开显示放大入口", win.file_browser_action.text(), "放大文件区")
+        _assert_sizes(t, "恢复之后重开保留原布局", win, original)
+
+
+def test_short_window_file_browser(root: Path, t: T) -> None:
+    """笔记本窗口使用默认分栏时也能换取更多文件行。"""
+    with _window(root) as (win, repo):
+        win.resize(1100, 720)
+        pid = repo.save_project(Project(title="默认分栏"))
+        win.refresh_projects()
+        win._select_project_by_id(pid)
+        _events()
+        before = win.tbl_files.viewport().height()
+        win.file_browser_action.trigger()
+        _events()
+        t.assert_true("720 高窗口放大后至少多显示一行", win.tbl_files.viewport().height() >= before + 16)
+        t.assert_true("缩小预览仍可浏览及打开文件", all(
+            w.isVisible() and w.height() > 0
+            for w in (win.preview._stack, win.preview._btn_next, win.preview._btn_open)
+        ))
+
+
 def test_detach_and_collapsed(root: Path, t: T) -> None:
     with _window(root) as (win, repo):
         win.resize(1250, 820)
@@ -245,6 +311,8 @@ def main() -> bool:
             ("不同库隔离", test_library_isolation),
             ("损坏设置回退", test_invalid_settings),
             ("弹出收回与折叠分栏", test_detach_and_collapsed),
+            ("左侧选项目、右侧浏览文件", test_file_browser_layout),
+            ("较矮窗口的默认分栏", test_short_window_file_browser),
         ):
             print(f"\n-> {name}", flush=True)
             test(root / name, t)

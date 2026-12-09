@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import logging
-import shutil
+import os
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal, Optional
@@ -210,7 +212,6 @@ def backup_library(
     progress 回调签名 ``(current, total, name) -> None``：``current/total`` 都是
     粗略文件计数，``name`` 是当前文件名。
     """
-    import tempfile
     # 在函数内部 import 同包内的 helper，避免文件顶部循环依赖
     from .cabinet import _is_app_global_entry, _is_library_owned_entry
 
@@ -224,12 +225,13 @@ def backup_library(
     target_zip.parent.mkdir(parents=True, exist_ok=True)
 
     base_name_in_zip = library_root.name
+    resolved_target = target_zip.resolve()
 
     # 第一遍：决定要不要把每个顶层条目纳入备份
     selected_top: list[Path] = []
     try:
         for p in library_root.iterdir():
-            if (p.resolve() == target_zip.resolve()
+            if (p.resolve() == resolved_target
                     or p.name in ("cabinet.db-wal", "cabinet.db-shm", "cabinet.db-journal")
                     or (p.name.startswith("cabinet.v") and p.name.endswith(".bak"))):
                 continue
@@ -249,30 +251,33 @@ def backup_library(
     # 端有断言依赖空 library/ 等子目录的存在）
     files_to_pack: list[tuple[Path, str]] = []
     empty_dirs: list[str] = []
+
+    def raise_scan_error(exc: OSError) -> None:
+        raise exc
+
     for top in selected_top:
         if top.is_file():
             arc = f"{base_name_in_zip}/{top.name}"
             files_to_pack.append((top, arc))
         elif top.is_dir():
-            had_any = False
-            for sub in top.rglob("*"):
-                if sub.is_file():
-                    if sub.resolve() == target_zip.resolve():
-                        continue
-                    rel = sub.relative_to(library_root).as_posix()
-                    arc = f"{base_name_in_zip}/{rel}"
-                    files_to_pack.append((sub, arc))
-                    had_any = True
-            if not had_any:
-                # 空目录：写一条目录条目占位
-                rel = top.relative_to(library_root).as_posix()
-                empty_dirs.append(f"{base_name_in_zip}/{rel}/")
+            for directory, children, filenames in os.walk(top, onerror=raise_scan_error):
+                folder = Path(directory)
+                if not children and not filenames:
+                    empty_dirs.append(f"{base_name_in_zip}/{folder.relative_to(library_root).as_posix()}/")
+                for filename in filenames:
+                    src = folder / filename
+                    if src.resolve() != resolved_target and src.is_file():
+                        files_to_pack.append((src, f"{base_name_in_zip}/{src.relative_to(library_root).as_posix()}"))
 
     with tempfile.TemporaryDirectory(prefix="cabinet_backup_") as tmp:
         snapshot = Path(tmp) / "cabinet.db"
         _write_backup_database(library_root / "cabinet.db", snapshot)
-        # 快照失败时尚未打开输出 zip，保留用户原有备份。
-        return _pack_backup_files(target_zip, snapshot, files_to_pack, empty_dirs, progress)
+        # 在目标卷完成整个 ZIP，最后一步才替换上一次备份。
+        with tempfile.TemporaryDirectory(dir=target_zip.parent, prefix=".cabinet-backup-") as work:
+            pending_zip = Path(work) / "backup.zip"
+            _pack_backup_files(pending_zip, snapshot, files_to_pack, empty_dirs, progress)
+            pending_zip.replace(target_zip)
+        return target_zip
 
 
 def _pack_backup_files(
@@ -293,7 +298,7 @@ def _pack_backup_files(
                 try:
                     progress(i, total, src.name)
                 except Exception:
-                    pass
+                    log.exception("备份进度显示失败")
 
     return target_zip
 
@@ -322,16 +327,24 @@ def restore_library(
     else:
         target_root.mkdir(parents=True, exist_ok=True)
 
-    # 解压到一个临时同级目录，再把里面"实际的库"挪到 target_root
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="cabinet_restore_") as tmp:
+    def report(done: int, total: int, name: str) -> None:
+        if progress is not None:
+            try:
+                progress(done, total, name)
+            except Exception:
+                log.exception("恢复进度显示失败")
+
+    # 临时解包与目标位于同一卷，安装只需改名，避免跨盘复制整份库。
+    with tempfile.TemporaryDirectory(prefix=".cabinet-restore-", dir=target_root) as tmp:
         with zipfile.ZipFile(src_zip, "r") as z:
-            z.extractall(tmp)
-            if progress is not None:
-                try:
-                    progress(1, 1, src_zip.name)
-                except Exception:
-                    pass
+            members = z.infolist()
+            last_update = 0.0
+            for index, member in enumerate(members):
+                if progress and (index == 0 or time.monotonic() - last_update >= 0.1):
+                    report(index, len(members) + 1, f"正在恢复：{member.filename}")
+                    last_update = time.monotonic()
+                z.extract(member, tmp)
+        report(len(members), len(members) + 1, "正在整理恢复目录…")
         # 找解压后的"库根"：要么直接就是 cabinet.db 所在目录，
         # 要么有一层包裹目录（backup_library 写出的就是这种）
         tmp_path = Path(tmp)
@@ -353,10 +366,28 @@ def restore_library(
         # 会把全局配置一起打包，搬到新位置就成了孤儿，后续删除/扫描时会
         # 困扰用户（被识别为 app_global 不删）。源头清理，restore 直接丢弃。
         from .cabinet import _is_app_global_entry
-        for item in chosen.iterdir():
-            if _is_app_global_entry(item.name):
-                continue
-            shutil.move(str(item), str(target_root / item.name))
+        moved: list[Path] = []
+        items = list(chosen.iterdir())
+        try:
+            for item in items:
+                if _is_app_global_entry(item.name):
+                    continue
+                destination = target_root / item.name
+                if destination.exists():
+                    raise FileExistsError(f"目标位置已被占用：{destination}")
+                item.rename(destination)
+                moved.append(destination)
+        except OSError as exc:
+            residual: list[str] = []
+            for installed in reversed(moved):
+                try:
+                    installed.rename(chosen / installed.name)
+                except OSError as undo:
+                    residual.append(f"{installed}：{type(undo).__name__}: {undo}")
+            detail = "\n".join(residual) if residual else "已撤回本次放入目标目录的文件。"
+            raise OSError(f"安装恢复文件 {item} 到 {target_root} 失败：{type(exc).__name__}: {exc}\n"
+                          f"回滚结果：{detail}") from exc
+        report(len(members) + 1, len(members) + 1, "恢复完成")
 
     return target_root
 

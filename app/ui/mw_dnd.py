@@ -4,6 +4,7 @@ Mixin：拖放导入：DropZone 显隐、拖放编排、批量文件夹导入
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import logging
 import shutil
@@ -369,24 +370,84 @@ class DnDMixin:
 
 
     def _run_batch_folder_import(self, dirs: list) -> None:
+        """先快照字段，再后台扫描来源；预览确认前不写入库。"""
+        from ..importer import cleanup_extracted_zips, scan_folders
+
+        if getattr(self, "_folder_scan_running", False):
+            return
+        sources = [Path(path) for path in dirs]
+        if not sources:
+            return
+        # SQLite 连接不跨线程；扫描只需要已存在字段的名字。
+        snapshot = ExportSnapshotRepo([], self.repo.list_fields())
+        self._folder_scan_running = True
+        worker_holder: list = []
+
+        def finish() -> None:
+            self._folder_scan_running = False
+            self._folder_scan_worker = None
+
+        def cancelled() -> None:
+            finish()
+            self.statusBar().showMessage("已取消导入扫描，未写入任何项目、字段或文件", 6000)
+
+        def failed(message: str) -> None:
+            finish()
+            logger.error("导入来源扫描失败：%s", message)
+            error(self, "导入扫描失败", "未能完成来源扫描，未写入任何项目、字段或文件。",
+                  detailed="来源：\n" + "\n".join(str(path) for path in sources)
+                  + f"\n失败阶段：扫描导入来源或清理临时解包\n{message}")
+
+        def scan(progress_cb, is_cancelled):
+            return scan_folders(sources, snapshot, progress=progress_cb, is_cancelled=is_cancelled)
+
+        def done(plans) -> None:
+            worker = worker_holder[0] if worker_holder else None
+            if worker is not None and worker.is_cancelled():
+                # 处理扫描返回后、主线程收到完成信号前的取消；清理也保持后台执行。
+                self._folder_scan_worker = run_with_progress(
+                    self, "取消导入扫描", "正在清理临时解包文件…",
+                    lambda _progress, _cancelled: cleanup_extracted_zips(plans, raise_on_error=True),
+                    on_done=lambda _result: cancelled(), on_error=failed, cancellable=False,
+                )
+                return
+            finish()
+            DnDMixin._continue_batch_folder_import(self, plans)
+
+        try:
+            worker = run_with_progress(
+                self, "扫描导入来源", "正在扫描项目包与文件夹…", scan,
+                on_done=done, on_cancel=cancelled, on_error=failed,
+            )
+            worker_holder.append(worker)
+            # 同步测试 runner 可能已经完成回调，此时不能重新登记已结束的 worker。
+            if self._folder_scan_running:
+                self._folder_scan_worker = worker
+        except Exception as exc:
+            failed(f"{type(exc).__name__}: {exc}")
+
+
+    def _continue_batch_folder_import(self, plans: list) -> None:
         """对每个文件夹独立建项目（task #10 主流程；task #36 线程化）。
 
-        流程：阶段 1（主线程：元数据 + 字段策略 + 建项目行）→
+        流程：预检（主线程：收齐字段策略）→ 阶段 1（元数据 + 建项目行）→
         阶段 2（worker：收集 + 复制文件）→ 阶段 3（主线程：写 files 行）。
         中途取消时，从未进入复制阶段的项目会删掉刚建的空项目行，
         保持与旧版"未导入"一致的语义。
         """
-        from pathlib import Path as _Path
         from ..importer import (
+            ImportOptions,
             cleanup_extracted_zips,
             copy_files_for_import,
             prepare_project_from_plan,
-            scan_folders,
             write_import_file_rows,
         )
         from .import_dialog import FieldPolicyAskDialog, ImportDialog
 
-        plans = scan_folders([_Path(d) for d in dirs], self.repo)
+        if plans and all(plan.scan_error for plan in plans):
+            warn(self, "无法导入", f"所选 {len(plans)} 项均无法读取，未创建项目。",
+                 detailed="\n\n".join(plan.scan_error for plan in plans))
+            return
         dlg = ImportDialog(
             plans, parent=self,
             recycle_source=self.repo.get_setting("storage_recycle_source", "0") == "1",
@@ -397,12 +458,29 @@ class DnDMixin:
             return
         options = dlg.options()
 
-        # 单项目级未匹配字段询问回调
-        def _ask_field_policy(folder, fields):
-            ask = FieldPolicyAskDialog(folder, fields, parent=self)
-            if ask.exec() != QDialog.Accepted:
-                return options.field_policy  # 用户取消 → 回退默认
-            return ask.policy()
+        # 先收齐逐项目决策；自动创建字段也会写库，必须晚于最后一次确认。
+        project_options: dict[int, ImportOptions] = {}
+        try:
+            for plan in plans:
+                if getattr(plan, "scan_error", ""):
+                    continue
+                policy = options.field_policy
+                if plan.unmatched_fields and not options.field_policy_apply_all:
+                    source = getattr(plan, "source_path", plan.folder)
+                    ask = FieldPolicyAskDialog(source, list(plan.unmatched_fields), parent=self)
+                    if ask.exec() != QDialog.Accepted:
+                        cleanup_extracted_zips(plans)
+                        self.statusBar().showMessage("已取消批量导入，未写入任何项目、字段或文件", 6000)
+                        return
+                    policy = ask.policy()
+                project_options[id(plan)] = replace(
+                    options, field_policy=policy, field_policy_apply_all=True,
+                )
+        except Exception as exc:
+            logger.exception("批量导入字段策略确认失败")
+            cleanup_extracted_zips(plans)
+            error(self, "批量导入失败", f"字段策略确认失败，尚未写入数据：{type(exc).__name__}: {exc}")
+            return
 
         # ---- 阶段 1（主线程）：元数据 + 字段策略 + 建项目行 ----
         prepared_projects: list = []  # (plan, project, warnings)
@@ -411,13 +489,13 @@ class DnDMixin:
             w: list[str] = []
             try:
                 project = prepare_project_from_plan(
-                    self.repo, plan, options, w, _ask_field_policy,
+                    self.repo, plan, project_options.get(id(plan), options), w,
                 )
                 pid = self.repo.save_project(project)
                 project.id = pid
                 prepared_projects.append((plan, project, w))
             except Exception as e:
-                all_warnings.append(f"[{plan.folder.name}] 导入失败：{e}")
+                all_warnings.append(f"[{plan.source_path}] 导入失败：{type(e).__name__}: {e}")
 
         if not prepared_projects:
             cleanup_extracted_zips(plans)
@@ -434,14 +512,17 @@ class DnDMixin:
             for i, (plan, project, _w) in enumerate(prepared_projects):
                 if is_cancelled():
                     break
-                progress_cb(i, n_plans, f"导入「{plan.folder.name}」…")
+                progress_cb(i, n_plans, f"导入「{plan.source_path.name}」…")
                 pw: list[str] = []
+                def report_file(done: int, total: int, name: str) -> None:
+                    progress_cb(i, n_plans, f"{plan.source_path.name} · {done}/{total} · {name}")
+
                 prep = copy_files_for_import(
                     self.library, project.id, plan, options, pw,
-                    is_cancelled=is_cancelled,
+                    is_cancelled=is_cancelled, progress=report_file,
                 )
                 results[project.id] = (prep, pw)
-            progress_cb(n_plans, n_plans, "")
+            progress_cb(len(results), n_plans, "")
             return {"results": results, "cancelled": is_cancelled()}
 
         # ---- 阶段 3（主线程）：写 files 行 + 收尾 ----
@@ -453,14 +534,14 @@ class DnDMixin:
                 last_pid: int | None = None
                 cleanup_candidates: list = []
                 for plan, project, w in prepared_projects:
-                    all_warnings.extend(f"[{plan.folder.name}] {x}" for x in w)
+                    all_warnings.extend(f"[{plan.source_path.name}] {x}" for x in w)
                     if project.id in results:
                         prep, pw = results[project.id]
                         n = write_import_file_rows(
                             self.repo, project, plan, prep, pw, library=self.library,
                             cleanup_candidates=cleanup_candidates,
                         )
-                        all_warnings.extend(f"[{plan.folder.name}] {x}" for x in pw)
+                        all_warnings.extend(f"[{plan.source_path.name}] {x}" for x in pw)
                         n_ok += 1
                         n_files_total += n
                         last_pid = project.id

@@ -16,7 +16,9 @@ from __future__ import annotations
 import sys
 import tempfile
 import traceback
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -165,6 +167,8 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
     real_lib_root = tmp / "real_lib"
     real_lib_root.mkdir()
     (real_lib_root / "library").mkdir()
+    (real_lib_root / "library" / "nested" / "empty").mkdir(parents=True)
+    (real_lib_root / "library" / "document.txt").write_text("合成文件", encoding="utf-8")
     (real_lib_root / ".llm-cabinet").touch()
     real_db = real_lib_root / "cabinet.db"
     real_repo = Repository(connect(real_db))
@@ -180,6 +184,16 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
     backup_zip = backup_library(real_lib_root, tmp / "backup.zip")
     t.assert_true("备份 zip 存在", backup_zip.is_file())
     t.assert_true("备份 zip 大小 > 0", backup_zip.stat().st_size > 0)
+    original_backup = backup_zip.read_bytes()
+    with patch.object(zipfile.ZipFile, "write", side_effect=OSError("模拟磁盘写入中断")):
+        try:
+            backup_library(real_lib_root, backup_zip)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("备份失败必须反馈")
+    t.assert_eq("备份中断保留原有 ZIP", backup_zip.read_bytes(), original_backup)
+    t.assert_eq("临时备份文件清理", list(tmp.glob(".cabinet-backup-*")), [])
 
     # ----------------------------------------------------------------
     # 阶段 7.5：backup_library 的 include_foreign / 跳过 app_global
@@ -190,10 +204,9 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
         '{"active_library": ""}', encoding="utf-8",
     )
 
-    import zipfile as _zipfile
     # 默认 include_foreign=True
     fat_zip = backup_library(real_lib_root, tmp / "fat.zip")
-    with _zipfile.ZipFile(fat_zip) as zf:
+    with zipfile.ZipFile(fat_zip) as zf:
         names = {n for n in zf.namelist()}
     t.assert_true(
         "默认（include_foreign=True）打包外来文件",
@@ -212,7 +225,7 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
     slim_zip = backup_library(
         real_lib_root, tmp / "slim.zip", include_foreign=False,
     )
-    with _zipfile.ZipFile(slim_zip) as zf:
+    with zipfile.ZipFile(slim_zip) as zf:
         slim_names = {n for n in zf.namelist()}
     t.assert_true(
         "瘦身备份不含外来文件",
@@ -246,6 +259,26 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
                   (restore_target / ".llm-cabinet").is_file())
     t.assert_true("恢复后含 library/ 子目录",
                   (restore_target / "library").is_dir())
+    t.assert_true("恢复同层有文件的多级空文件夹",
+                  (restore_target / "library" / "nested" / "empty").is_dir())
+    retry_target = tmp / "retry-target"
+    rename = Path.rename
+    attempted: list[Path] = []
+    def fail_second(source: Path, target: Path):
+        if target.parent == retry_target:
+            attempted.append(target)
+            if len(attempted) == 2:
+                raise PermissionError("模拟恢复位置占用")
+        return rename(source, target)
+    with patch.object(Path, "rename", fail_second):
+        try:
+            restore_library(backup_zip, retry_target)
+        except OSError as exc:
+            t.assert_in("恢复失败显示异常", "PermissionError", str(exc))
+        else:
+            raise AssertionError("模拟安装失败必须反馈")
+    t.assert_eq("恢复中断撤回已安装文件以便重试", list(retry_target.iterdir()), [])
+    t.assert_eq("原位置直接重试恢复", restore_library(backup_zip, retry_target), retry_target)
 
     # 打开恢复后的 db 验证数据
     restored_repo = Repository(connect(restore_target / "cabinet.db"))
@@ -268,7 +301,7 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
     (legacy_src / "user_note.md").write_text("u", encoding="utf-8")
     # 手工构造旧版归档，确保 restore 确实收到旧备份夹带的全局配置。
     legacy_zip = tmp / "legacy_backup.zip"
-    with _zipfile.ZipFile(legacy_zip, "w") as zf:
+    with zipfile.ZipFile(legacy_zip, "w") as zf:
         for entry in legacy_src.iterdir():
             zf.write(entry, f"legacy_lib/{entry.name}")
     legacy_target = tmp / "legacy_restored"
@@ -305,7 +338,6 @@ def _run_all(tmp: Path, t: T, repos: list[Repository]) -> None:
     t.assert_true("不存在的备份 → 抛 FileNotFoundError", threw)
 
     # 不是合法库的 zip（手工造一个只含 user.txt 的 zip）
-    import zipfile
     fake_zip = tmp / "fake.zip"
     with zipfile.ZipFile(fake_zip, "w") as z:
         z.writestr("readme.txt", "not a library")

@@ -27,7 +27,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QItemSelectionModel, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QInputMethodEvent, QKeyEvent
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -138,8 +139,17 @@ def test_search_completion_replaces_focus_menu(tmp: Path, t: T) -> None:
             # 输入 "ta" → 补全出现且含 tag: 候选
             win.search_box.setFocus()
             _app().processEvents()
-            win.search_box.setText("ta")
+            # 按键交给窗口分发，直接发给搜索框会绕过原生弹层的键盘抓取。
+            window = win.windowHandle()
+            refreshed = QSignalSpy(win._search_timer.timeout)
+            QTest.keyClick(window, Qt.Key_T)
             _app().processEvents()
+            t.assert_true("首字符触发候选", win._completion.isVisible())
+            t.assert_true("候选显示时防抖搜索照常执行", refreshed.count() > 0 or refreshed.wait(2000))
+            t.assert_true("候选出现后没有弹窗接管键盘", QApplication.activePopupWidget() is None)
+            QTest.keyClick(window, Qt.Key_A)
+            _app().processEvents()
+            t.assert_eq("候选出现后继续输入", win.search_box.text(), "ta")
             t.assert_true("completion visible on typing", win._completion.has_candidates())
             labels = [
                 win._completion.item(i).text()
@@ -149,6 +159,19 @@ def test_search_completion_replaces_focus_menu(tmp: Path, t: T) -> None:
                 "field candidate offers tag:",
                 any(x.startswith("tag:") for x in labels),
             )
+
+            # 模拟输入法向当前焦点对象发送预编辑及提交，预编辑不应改写查询。
+            focused = _app().focusObject()
+            t.assert_true("输入法焦点仍在搜索框", focused is win.search_box)
+            if focused is not None:
+                _app().sendEvent(focused, QInputMethodEvent("ke", []))
+                t.assert_eq("拼音预编辑保留原查询", win.search_box.text(), "ta")
+                commit = QInputMethodEvent()
+                commit.setCommitString("科")
+                _app().sendEvent(focused, commit)
+                t.assert_eq("中文上屏接在已输入字符后", win.search_box.text(), "ta科")
+            QTest.keyClick(window, Qt.Key_Backspace)
+            t.assert_eq("退格恢复字段前缀", win.search_box.text(), "ta")
 
             # 应用字段补全 → 文本变 tag:，继续出标签值候选
             win._apply_completion("tag:", "token")

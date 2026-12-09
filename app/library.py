@@ -25,17 +25,32 @@ class Library:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def import_copy(self, project_id: int, src: Path) -> str:
+    def import_copy(self, project_id: int, src: Path, *, name: str | None = None) -> str:
         """把 src 复制进 project 目录，返回相对仓库根的路径（POSIX 风格）。"""
         src = Path(src)
         target_dir = self.project_dir(project_id)
-        target = target_dir / src.name
-        # 同名冲突：自动加序号
-        i = 1
-        while target.exists():
-            target = target_dir / f"{src.stem}_{i}{src.suffix}"
-            i += 1
-        shutil.copy2(src, target)
+        filename = name if name is not None else src.name
+        if not filename or filename in (".", "..") or Path(filename).name != filename:
+            raise ValueError(f"无效的目标文件名：{filename!r}")
+        name_path = Path(filename)
+        index = 0
+        while True:
+            target = target_dir / (filename if index == 0 else f"{name_path.stem}_{index}{name_path.suffix}")
+            try:
+                # 独占本次要写入的文件，其他同时导入的同名文件另取序号。
+                target.touch(exist_ok=False)
+                break
+            except FileExistsError:
+                index += 1
+        try:
+            shutil.copy2(src, target)
+        except OSError as exc:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                raise OSError(f"复制 {src} 到 {target} 失败：{type(exc).__name__}: {exc}\n"
+                              f"未写完的副本保留在 {target}：{type(cleanup_error).__name__}: {cleanup_error}") from exc
+            raise OSError(f"复制 {src} 到 {target} 失败，已清理未完成副本：{type(exc).__name__}: {exc}") from exc
         return target.relative_to(self.root).as_posix()
 
     def resolve(self, path: str, is_relative: bool) -> Path:

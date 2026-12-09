@@ -1,7 +1,7 @@
 """LLM 任务面板：运行中 + 历史。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, Slot, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..models import LLMTask
 from ..repository import Repository
 from .dialogs import confirm, info
 from ..utils import utc_to_local_str
@@ -24,9 +25,18 @@ class LLMTasksDialog(QDialog):
     # 重新应用建议到项目后发出，主窗口可据此刷新待审阅 / 列表
     suggestions_reapplied = Signal(int, int)   # (project_id, count)
 
-    def __init__(self, repo: Repository, parent=None):
+    def __init__(self, repo: Repository, parent=None, *, task_queue=None):
         super().__init__(parent)
         self.repo = repo
+        self._tasks: list[LLMTask] | None = None
+        self._current_task: LLMTask | None = None
+        self._refresh_pending = False
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(50)
+        self._refresh_timer.timeout.connect(self.reload)
+        if task_queue is not None:
+            task_queue.task_changed.connect(self._on_task_changed)
         self.setWindowTitle("LLM 任务")
         self.resize(720, 540)
 
@@ -46,6 +56,7 @@ class LLMTasksDialog(QDialog):
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         h = self.tbl.horizontalHeader()
         h.setSectionResizeMode(0, QHeaderView.Stretch)
         h.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -81,46 +92,98 @@ class LLMTasksDialog(QDialog):
         self.tbl.itemSelectionChanged.connect(self._on_sel)
         self.reload()
 
+    @Slot(int)
+    def _on_task_changed(self, _task_id: int) -> None:
+        """复用队列状态信号，合并短时间内的变化；隐藏时不查询数据库。"""
+        self._refresh_pending = True
+        if self.isVisible() and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._refresh_pending:
+            self.reload()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._refresh_timer.stop()
+        super().hideEvent(event)
+
+    def _selected_task_id(self) -> int | None:
+        """按真实选区取任务ID；清空选区后残留的 currentRow 不能作为动作目标。"""
+        rows = self.tbl.selectionModel().selectedRows(0)
+        return rows[0].data(Qt.UserRole) if rows else None
+
+    def _selected_task(self) -> LLMTask | None:
+        tid = self._selected_task_id()
+        if tid is None:
+            return None
+        with self.repo.db_lock:
+            return next((task for task in self.repo.list_llm_tasks(limit=500) if task.id == tid), None)
+
     def reload(self) -> None:
-        tasks = self.repo.list_llm_tasks(limit=200)
+        self._refresh_timer.stop()
+        self._refresh_pending = False
+        with self.repo.db_lock:
+            tasks = self.repo.list_llm_tasks(limit=200)
         # 排序：运行中/排队 优先，按时间倒序
         order = {"running": 0, "queued": 1, "failed": 2, "done": 3, "cancelled": 4}
         tasks.sort(key=lambda t: (order.get(t.status, 9), -(t.id or 0)))
+        # 重复信号不会重建单元格，避免历史阅读区和选区不断重绘。
+        if tasks == self._tasks:
+            return
+        selected_id = self._selected_task_id()
+        current_column = max(0, self.tbl.currentColumn())
+        vertical = self.tbl.verticalScrollBar().value()
+        horizontal = self.tbl.horizontalScrollBar().value()
+        top_item = self.tbl.item(self.tbl.rowAt(0), 0)
+        anchor_id = top_item.data(Qt.UserRole) if top_item else None
+        anchor_offset = self.tbl.visualItemRect(top_item).top() if top_item else 0
         kind_label = {"meta_suggest": "LLM 元数据建议"}
         status_label = {
             "queued": "排队中", "running": "运行中",
             "done": "✓ 完成", "failed": "✗ 失败",
             "cancelled": "已取消", "superseded": "被覆盖",
         }
-        self.tbl.setRowCount(len(tasks))
-        for r, t in enumerate(tasks):
-            it_proj = QTableWidgetItem(t.project_title or "(已删除)")
-            it_proj.setData(Qt.UserRole, t.id)
-            self.tbl.setItem(r, 0, it_proj)
-            self.tbl.setItem(r, 1, QTableWidgetItem(kind_label.get(t.type, t.type)))
-            it_st = QTableWidgetItem(status_label.get(t.status, t.status))
-            self.tbl.setItem(r, 2, it_st)
-            tk = ""
-            if t.status == "done":
-                tk = f"{t.tokens_in}↑ / {t.tokens_out}↓"
-            self.tbl.setItem(r, 3, QTableWidgetItem(tk))
-            ts = t.finished_at or t.started_at or t.created_at or ""
-            self.tbl.setItem(r, 4, QTableWidgetItem(utc_to_local_str(ts)))
+        blocked = self.tbl.blockSignals(True)
+        updates_enabled = self.tbl.updatesEnabled()
+        self.tbl.setUpdatesEnabled(False)
+        try:
+            self.tbl.clearSelection()
+            self.tbl.setCurrentCell(-1, -1)
+            self.tbl.setRowCount(len(tasks))
+            rows_by_id = {}
+            for r, t in enumerate(tasks):
+                rows_by_id[t.id] = r
+                it_proj = QTableWidgetItem(t.project_title or "(已删除)")
+                it_proj.setData(Qt.UserRole, t.id)
+                self.tbl.setItem(r, 0, it_proj)
+                self.tbl.setItem(r, 1, QTableWidgetItem(kind_label.get(t.type, t.type)))
+                it_st = QTableWidgetItem(status_label.get(t.status, t.status))
+                self.tbl.setItem(r, 2, it_st)
+                tk = ""
+                if t.status == "done":
+                    tk = f"{t.tokens_in}↑ / {t.tokens_out}↓"
+                self.tbl.setItem(r, 3, QTableWidgetItem(tk))
+                ts = t.finished_at or t.started_at or t.created_at or ""
+                self.tbl.setItem(r, 4, QTableWidgetItem(utc_to_local_str(ts)))
+            if selected_id in rows_by_id:
+                self.tbl.setCurrentCell(rows_by_id[selected_id], current_column)
+            # 按原先正在阅读的任务定位顶部，避免新任务或状态排序挤走历史。
+            if anchor_id in rows_by_id:
+                self.tbl.scrollToItem(self.tbl.item(rows_by_id[anchor_id], 0), QAbstractItemView.PositionAtTop)
+                self.tbl.verticalScrollBar().setValue(self.tbl.verticalScrollBar().value() - anchor_offset)
+            else:
+                self.tbl.verticalScrollBar().setValue(vertical)
+            self.tbl.horizontalScrollBar().setValue(horizontal)
+        finally:
+            self.tbl.blockSignals(blocked)
+            self.tbl.setUpdatesEnabled(updates_enabled)
+        self._tasks = tasks
+        self._on_sel()
 
     def _on_sel(self) -> None:
-        r = self.tbl.currentRow()
-        if r < 0:
-            self.lbl_detail.setText("")
-            self._b_view_prompt.setEnabled(False)
-            self._b_reapply.setEnabled(False)
-            return
-        it = self.tbl.item(r, 0)
-        if not it:
-            return
-        tid = it.data(Qt.UserRole)
-        # 重新查
-        tasks = self.repo.list_llm_tasks(limit=500)
-        t = next((x for x in tasks if x.id == tid), None)
+        self._current_task = None
+        t = self._selected_task()
         if not t:
             self.lbl_detail.setText("")
             self._b_view_prompt.setEnabled(False)
@@ -181,7 +244,8 @@ class LLMTasksDialog(QDialog):
         self.lbl_detail.setTextFormat(Qt.RichText)
 
     def _show_prompt_dialog(self) -> None:
-        t = getattr(self, "_current_task", None)
+        self._on_sel()
+        t = self._current_task
         if t is None:
             return
         import json as _json
@@ -231,7 +295,8 @@ class LLMTasksDialog(QDialog):
     def _reapply_suggestions(self) -> None:
         """把所选任务存的 suggestions 重新写入 project_field_suggestions（pending）。
         同字段的旧 pending 会被 add_suggestions 自动 superseded。"""
-        t = getattr(self, "_current_task", None)
+        self._on_sel()
+        t = self._current_task
         if t is None or t.status != "done" or t.project_id is None:
             return
 

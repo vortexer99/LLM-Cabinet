@@ -14,15 +14,18 @@ task #28 T3 增强：
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from .library import Library
+from .exporter import sanitize_filename
 from .import_preferences import apply_import_auto_cover
 from .models import FIELD_TYPES, FileItem, PendingFile, Project
 from .repository import Repository
@@ -30,7 +33,7 @@ from .storage_cleanup import (
     STORAGE_RECYCLE_SOURCE_KEY, SourceSnapshot, capture_storage_source,
     cleanup_storage_sources,
 )
-from .utils import detect_kind
+from .utils import OperationCancelled, detect_kind
 
 # 当前导入器已知的最高 project-export schema 版本
 # @3: files.json 含 subfolder + is_cover + origin（task #28 / task #30）
@@ -57,14 +60,24 @@ class ImportPlan:
     unmatched_fields: list[str] = dc_field(default_factory=list)  # 库内不存在的字段名
     unmatched_field_values: dict[str, str] = dc_field(default_factory=dict)  # 备用：append_to_desc 时用
     is_zip: bool = False                      # 是否从 ZIP 解压而来（task #28 T3）
+    scan_error: str = ""                      # 输入不可读，此项不能继续导入
+    archive_path: Path | None = None
+    _temp_dir: Path | None = None
+
+    @property
+    def source_path(self) -> Path:
+        """用户选中的原路径，用于导入预览和结果明细。"""
+        return self.archive_path or self.folder
 
     @property
     def status_text(self) -> str:
         """给 UI 状态列用的简短文本。"""
-        if not self.has_project_json:
-            return "⚪ 普通文件夹"
+        if self.scan_error:
+            return "无法导入，将跳过"
         if self.parse_error:
-            return f"⚠ 配置解析失败：{self.parse_error}"
+            return f"⚠ 配置解析失败，将仅导入文件：{self.parse_error}"
+        if not self.has_project_json:
+            return "仅导入文件" if self.is_zip else "⚪ 普通文件夹"
         warns: list[str] = []
         if self.is_future_schema:
             warns.append("更新版本生成")
@@ -104,73 +117,151 @@ def effective_import_storage_mode(
 # =============================================================================
 # 扫描阶段
 # =============================================================================
-def scan_folders(folders: list[Path], repo: Repository) -> list[ImportPlan]:
+def scan_folders(
+    folders: list[Path], repo: Repository, *,
+    progress: Callable[[int, int, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> list[ImportPlan]:
     """扫描每个文件夹，识别其中是否存在合法的 ``project.json``。
 
     支持 ZIP 包：传入 .zip 文件时会自动解包到临时目录进行扫描。
     导入完成后临时目录会被清理。
 
-    不实际导入；返回 ``ImportPlan`` 列表供 UI 展示。
+    不实际导入；返回 ``ImportPlan`` 列表供 UI 展示。后台使用时 repo 只能是
+    主线程预先准备的字段快照（只调用 list_fields），不能传真实数据库连接。
+    取消会清理本次全部临时解包目录，再抛出 OperationCancelled。
     """
     existing_field_names = {f.name for f in repo.list_fields()}
     plans: list[ImportPlan] = []
 
-    # task #28 T3: 支持 ZIP 包导入
-    temp_dirs: list[Path] = []  # 记录临时目录，扫描完成后不清理（由调用方在导入完成后清理）
+    def check_cancelled() -> None:
+        if is_cancelled is not None and is_cancelled():
+            raise OperationCancelled()
 
-    for folder in folders:
-        folder = Path(folder)
-
-        # 检测 ZIP 文件
-        if folder.suffix.lower() == ".zip" and folder.is_file():
+    try:
+        for index, folder in enumerate(folders):
+            check_cancelled()
+            folder = Path(folder)
+            temp_dir = None
+            stage = "检查导入来源"
+            # 立即登记临时目录所有权，取消发生在当前包中途时也能统一清理。
+            pending = ImportPlan(folder=folder)
+            plans.append(pending)
+            if progress is not None:
+                progress(index, len(folders), f"正在扫描：{folder.name}")
             try:
-                temp_dir, zip_path = _extract_zip_to_temp(folder)
-                plan = _scan_one(temp_dir, existing_field_names)
-                plan._temp_dir = temp_dir  # 临时目录，导入完成后清理
-                plan._zip_path = zip_path  # 原始 ZIP 路径
-                plan.is_zip = True
-                plans.append(plan)
-            except Exception as e:
-                # ZIP 解压失败，创建一个带错误信息的 plan
-                plan = ImportPlan(folder=folder)
-                plan.parse_error = f"ZIP 解压失败：{e}"
-                plan.has_project_json = False
-                plans.append(plan)
-            continue
-
-        plan = _scan_one(folder, existing_field_names)
-        plans.append(plan)
+                if folder.is_dir():
+                    stage = "扫描项目配置"
+                    plan = _scan_one(folder, existing_field_names)
+                elif folder.suffix.lower() == ".zip":
+                    stage = "打开 ZIP 项目包"
+                    with zipfile.ZipFile(folder, "r") as archive:
+                        stage = "解压 ZIP 项目包"
+                        temp_dir = Path(tempfile.mkdtemp(prefix="llm_cabinet_import_"))
+                        pending._temp_dir = temp_dir
+                        _safe_extract_zip(archive, temp_dir, progress=progress,
+                                          is_cancelled=is_cancelled)
+                    check_cancelled()
+                    stage = "扫描 ZIP 项目配置"
+                    plan = _scan_one(temp_dir, existing_field_names)
+                    plan._temp_dir = temp_dir
+                    plan.archive_path = folder
+                    plan.is_zip = True
+                elif not folder.exists():
+                    raise FileNotFoundError("所选来源已不存在")
+                else:
+                    raise ValueError("请选择项目文件夹或 ZIP 项目包")
+            except OperationCancelled:
+                raise
+            except Exception as exc:
+                detail = f"来源：{folder}\n失败阶段：{stage}\n原因：{type(exc).__name__}: {exc}"
+                if temp_dir is not None:
+                    detail += f"\n临时解包位置：{temp_dir}"
+                    try:
+                        shutil.rmtree(temp_dir)
+                        detail += "\n已清理部分解包内容。"
+                    except OSError as cleanup_error:
+                        detail += f"\n未能清理，请检查上述临时目录：{type(cleanup_error).__name__}: {cleanup_error}"
+                plan = ImportPlan(folder=folder, scan_error=detail)
+            plans[-1] = plan
+        check_cancelled()
+    except Exception:
+        cleanup_extracted_zips(plans, raise_on_error=True)
+        raise
 
     return plans
 
 
-def _extract_zip_to_temp(zip_path: Path) -> tuple[Path, Path]:
-    """解压 ZIP 到临时目录，返回 (临时目录路径, ZIP文件路径)。"""
-    temp_dir = Path(tempfile.mkdtemp(prefix="llm_cabinet_import_"))
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        _safe_extract_zip(zf, temp_dir)
-    return temp_dir, zip_path
-
-
-def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: Path) -> None:
-    """安全解压 ZIP，拒绝写出目标目录的成员。"""
+def _safe_extract_zip(
+    zf: zipfile.ZipFile, target_dir: Path, *,
+    progress: Callable[[int, int, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> None:
+    """分块安全解压 ZIP，拒绝越界路径并在文件内响应取消。"""
     target_root = target_dir.resolve()
-    for info in zf.infolist():
+    members = zf.infolist()
+    total_bytes = sum(info.file_size for info in members if not info.is_dir())
+    completed_bytes = 0
+
+    def check_cancelled() -> None:
+        if is_cancelled is not None and is_cancelled():
+            raise OperationCancelled()
+
+    def report(completed_files: int, label: str) -> None:
+        if progress is None:
+            return
+        # 百分比刻度避免大包字节数超过 Qt int32；单个大文件内也能更新进度。
+        if completed_files == len(members):
+            value = 1000
+        elif total_bytes:
+            value = min(1000, completed_bytes * 1000 // total_bytes)
+        else:
+            value = completed_files * 1000 // len(members) if members else 1000
+        progress(value, 1000, label)
+
+    for info in members:
+        check_cancelled()
         dest = (target_root / info.filename).resolve()
         if dest != target_root and target_root not in dest.parents:
             raise ValueError(f"ZIP 包含非法路径：{info.filename}")
-    zf.extractall(target_root)
+    last_update = 0.0
+    for index, info in enumerate(members):
+        check_cancelled()
+        dest = (target_root / info.filename).resolve()
+        label = f"正在解压：{info.filename}（{index + 1}/{len(members)}）"
+        report(index, label)
+        if info.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as source, dest.open("wb") as output:
+                while True:
+                    check_cancelled()
+                    block = source.read(1024 * 1024)
+                    if not block:
+                        break
+                    output.write(block)
+                    completed_bytes += len(block)
+                    if progress is not None and time.monotonic() - last_update >= 0.05:
+                        report(index, label)
+                        last_update = time.monotonic()
+        report(index + 1, label)
 
 
-def cleanup_extracted_zips(plans: list[ImportPlan]) -> None:
+def cleanup_extracted_zips(plans: list[ImportPlan], *, raise_on_error: bool = False) -> None:
     """清理从 ZIP 解压出来的临时目录。"""
+    failures: list[str] = []
     for plan in plans:
-        temp_dir = getattr(plan, "_temp_dir", None)
+        temp_dir = plan._temp_dir
         if temp_dir and temp_dir.exists():
             try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            except Exception:
-                pass
+                shutil.rmtree(temp_dir)
+            except OSError as exc:
+                logging.exception("清理解包临时目录失败：%s", temp_dir)
+                failures.append(f"来源：{plan.source_path}\n目标：{temp_dir}\n"
+                                f"失败阶段：清理解包临时目录\n{type(exc).__name__}: {exc}")
+    if failures and raise_on_error:
+        raise RuntimeError("部分临时解包文件未能清理，实际保留位置如下：\n" + "\n\n".join(failures))
 
 
 def _scan_one(folder: Path, existing_field_names: set[str]) -> ImportPlan:
@@ -182,8 +273,8 @@ def _scan_one(folder: Path, existing_field_names: set[str]) -> ImportPlan:
 
     plan.has_project_json = True
     try:
-        raw = pj.read_text(encoding="utf-8")
-    except OSError as e:
+        raw = pj.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as e:
         plan.parse_error = f"读取失败：{e}"
         plan.has_project_json = False
         return plan
@@ -292,6 +383,10 @@ def prepare_project_from_plan(
     调用方负责 ``repo.save_project``。
     """
     # ---- 决定项目元数据 ----
+    if plan.scan_error:
+        raise ValueError(plan.scan_error)
+    if plan.parse_error:
+        warnings.append(f"{plan.source_path} 的 project.json 无法读取，已按普通文件夹导入：{plan.parse_error}")
     project, tags, field_value_map = _build_project_from_plan(
         plan, options, warnings, repo,
     )
@@ -335,30 +430,36 @@ def copy_files_for_import(
     已处理完的部分（不抛异常，由调用方决定如何收尾）。
     """
     storage_mode = effective_import_storage_mode(plan, options)
-    pending_files, file_id_map = _collect_files_to_import(plan)
+    pending_files, file_id_map = _collect_files_to_import(plan, warnings)
     pf_to_old_id = {id(pf): old_id for old_id, pf in file_id_map.items()}
 
     prepared: list[tuple[PendingFile, str, bool, int | None, SourceSnapshot | None]] = []
     total = len(pending_files)
     for i, pf in enumerate(pending_files):
         if is_cancelled is not None and is_cancelled():
-            break  # 已复制的部分照常返回，主线程决定收尾
+            warnings.append(f"已取消，以下 {total - i} 个文件未处理：\n"
+                            + "\n".join(str(p.src) for p in pending_files[i:]))
+            break
         try:
             if storage_mode == "copy":
                 snapshot = None if plan.is_zip else capture_storage_source(pf.src)
-                rel = library.import_copy(project_id, pf.src)
+                if pf.copy_name:
+                    rel = library.import_copy(project_id, pf.src, name=pf.copy_name)
+                else:
+                    rel = library.import_copy(project_id, pf.src)
                 prepared.append((pf, rel, True, pf_to_old_id.get(id(pf)), snapshot))
             else:
                 prepared.append(
                     (pf, str(pf.src.resolve()), False, pf_to_old_id.get(id(pf)), None)
                 )
         except Exception as e:
-            warnings.append(f"导入文件失败 {pf.src.name}：{e}")
+            warnings.append(f"文件：{pf.src.name}\n源路径：{pf.src}\n阶段：准备导入文件\n"
+                            f"异常：{type(e).__name__}: {e}")
         if progress is not None:
             try:
                 progress(i + 1, total, pf.src.name)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("导入进度更新失败")
     return prepared
 
 
@@ -399,7 +500,17 @@ def write_import_file_rows(
                     pass
             n_added += 1
         except Exception as e:
-            warnings.append(f"导入文件失败 {pf.src.name}：{e}")
+            # 每条记录独立提交，撤销失败写入，确保后续记录可以继续导入。
+            rollback = ""
+            try:
+                repo.conn.rollback()
+            except Exception as undo:
+                rollback = f"\n数据库回滚失败：{type(undo).__name__}: {undo}"
+            target = library.resolve(stored_path, True) if library and is_rel else stored_path
+            if is_rel:
+                rollback += f"\n仓储副本保留在：{target}"
+            warnings.append(f"文件：{pf.src.name}\n源路径：{pf.src}\n目标路径：{target}\n"
+                            f"失败阶段：登记文件记录\n异常：{type(e).__name__}: {e}{rollback}")
 
     # task #28 T3：封面还原
     pj = plan.project_json or {}
@@ -458,7 +569,7 @@ def _build_project_from_plan(
         proj.title = proj_data["title"].strip()
     else:
         # ZIP 解包目录是随机临时名称，标题应沿用用户选择的原包名称。
-        source = getattr(plan, "_zip_path", plan.folder)
+        source = plan.source_path
         proj.title = source.stem if plan.is_zip else source.name
 
     # 顶层老系统字段（v3 schema 兼容兜底）：
@@ -643,12 +754,14 @@ def _safe_exported_file_path(folder: Path, rel_path: object) -> Path:
     return resolved
 
 
-def _collect_files_to_import(plan: ImportPlan) -> tuple[list[PendingFile], dict[int, PendingFile]]:
+def _collect_files_to_import(
+    plan: ImportPlan, warnings: list[str] | None = None,
+) -> tuple[list[PendingFile], dict[int, PendingFile]]:
     """从文件夹收集待导入的文件路径，附带 subfolder 信息（task #17 / task #28 T3）。
 
-    - 跳过导出包元数据（``project.json`` / ``files.json`` / ``README.md``）
+    - 普通目录保留 README、根文件和完整子目录；只对导出包排除元数据
     - 若存在 ``files.json``（task #28 @3 导出包），优先读取其中的 subfolder/label/origin
-    - 若存在 ``files/`` 子目录，优先用其中的文件
+    - 项目包缺少清单时，从包内 ``files/`` 子目录收集文件
     - 否则递归扫整个文件夹，跳过隐藏文件
 
     返回：
@@ -658,59 +771,66 @@ def _collect_files_to_import(plan: ImportPlan) -> tuple[list[PendingFile], dict[
     folder = plan.folder
     file_id_map: dict[int, PendingFile] = {}
 
-    # task #28 T3：优先读取 files.json 获取 subfolder/label/origin
+    notices = warnings if warnings is not None else []
     files_json_path = folder / "files.json"
+    files_list = None
     if files_json_path.is_file():
         try:
-            with open(files_json_path, encoding="utf-8") as f:
+            with files_json_path.open(encoding="utf-8-sig") as f:
                 files_data = json.load(f)
-            files_list = files_data.get("files", [])
-            preserve_structure = files_data.get("preserve_structure", True)
-            pending_files: list[PendingFile] = []
+            entries = files_data.get("files") if isinstance(files_data, dict) else None
+            if isinstance(entries, list) and (
+                plan.has_project_json or any(isinstance(e, dict) and "exported_to" in e for e in entries)
+            ):
+                files_list = entries
+            elif plan.has_project_json:
+                raise ValueError("缺少有效的 files 列表")
+        except (OSError, ValueError) as exc:
+            if plan.has_project_json:
+                notices.append(f"读取 {plan.source_path} 内的 files.json 失败，改按目录收集文件。"
+                               f"原因：{type(exc).__name__}: {exc}")
 
-            for fe in files_list:
-                try:
-                    exported_to = fe.get("exported_to")
-                    if not exported_to:
-                        continue
-                    src = _safe_exported_file_path(folder, exported_to)
-                    if not src.exists():
-                        continue
-
-                    # task #28 T3：从 files.json 读取 subfolder/label/origin
-                    subfolder = _safe_project_subfolder(fe.get("subfolder", ""))
-                    label = fe.get("label", "")
-                    origin = fe.get("origin", "user")
-                    if origin not in ("user", "generated"):
-                        origin = "user"
-                    old_id = fe.get("id")
-                except (TypeError, ValueError, OSError):
-                    continue
-
-                pf = PendingFile(
-                    src=src.resolve(),
-                    subfolder=subfolder,
-                    label=label,
-                    origin=origin,
-                )
-                pending_files.append(pf)
-
+    if files_list is not None:
+        pending_files: list[PendingFile] = []
+        for number, entry in enumerate(files_list, start=1):
+            path_label = f"files.json 第 {number} 项"
+            try:
+                if not isinstance(entry, dict):
+                    raise ValueError("文件记录不是对象")
+                exported_to = entry.get("exported_to")
+                if exported_to is None and "exported_to" in entry:
+                    continue  # 导出时仅记录外部引用，包内没有文件
+                path_label += f"（{exported_to}）"
+                src = _safe_exported_file_path(folder, exported_to)
+                if not src.is_file():
+                    raise FileNotFoundError("清单列出的文件未包含在项目包中")
+                subfolder = _safe_project_subfolder(entry.get("subfolder", ""))
+                origin = entry.get("origin")
+                pf = PendingFile(src=src, subfolder=subfolder, label=str(entry.get("label") or ""),
+                                 origin="generated" if origin == "generated" else "user")
+                old_id = entry.get("id")
                 if old_id is not None:
-                    file_id_map[int(old_id)] = pf
-
-                # 拍平模式下：如果没有 subfolder 但 preserve_structure=False，
-                # 需要从 exported_to 路径反推
-                if not subfolder and not preserve_structure and fe.get("exported_to"):
-                    # exported_to 可能是 "files/xxx_123.pdf" 形式
-                    exported = fe.get("exported_to", "")
-                    if exported.startswith("files/"):
-                        # 尝试从文件名提取 id 来还原（如果需要）
-                        pass
-
-            # 返回从 files.json 收集的文件
-            return sorted(pending_files, key=lambda pf: pf.src), file_id_map
-        except Exception:
-            pass  # 文件损坏时回退到物理扫描
+                    try:
+                        file_id = int(old_id)
+                        file_id_map[file_id] = pf
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        notices.append(f"来源：{plan.source_path}，{path_label}\n"
+                                       f"原文件 ID {old_id!r} 无效，文件照常导入，无法按此 ID 恢复封面。"
+                                       f"原因：{type(exc).__name__}: {exc}")
+                    else:
+                        # 仅还原本软件导出时加的 ID，其他来源的包使用实际文件名。
+                        original = entry.get("original_path")
+                        if isinstance(original, str) and original:
+                            name = sanitize_filename(original.replace("\\", "/").rsplit("/", 1)[-1],
+                                                     fallback=f"file_{file_id}")
+                            leaf = Path(name)
+                            if src.name in (f"{file_id}__{name}", f"{leaf.stem}_{file_id}{leaf.suffix}"):
+                                pf.copy_name = name
+                pending_files.append(pf)
+            except (TypeError, ValueError, OSError) as exc:
+                notices.append(f"来源：{plan.source_path}，{path_label}\n阶段：读取导入清单，已跳过此记录。"
+                               f"原因：{type(exc).__name__}: {exc}")
+        return sorted(pending_files, key=lambda pf: pf.src), file_id_map
 
     # 回退：物理目录结构扫描
     def _make(src: Path, root: Path) -> PendingFile:
@@ -719,7 +839,7 @@ def _collect_files_to_import(plan: ImportPlan) -> tuple[list[PendingFile], dict[
         return PendingFile(src=src.resolve(), subfolder=subfolder)
 
     files_dir = folder / "files"
-    if files_dir.is_dir():
+    if plan.has_project_json and files_dir.is_dir():
         out = sorted(
             (_make(p, files_dir) for p in files_dir.rglob("*") if p.is_file()),
             key=lambda pf: pf.src,
@@ -727,7 +847,7 @@ def _collect_files_to_import(plan: ImportPlan) -> tuple[list[PendingFile], dict[
         # 回退模式下 file_id_map 为空
         return out, file_id_map
 
-    skip_names = {"project.json", "files.json", "README.md"}
+    skip_names = {"project.json", "files.json", "README.md"} if plan.has_project_json else set()
     out: list[PendingFile] = []
     for p in folder.rglob("*"):
         if not p.is_file():

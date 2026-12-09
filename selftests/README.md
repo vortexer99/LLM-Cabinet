@@ -14,6 +14,16 @@
 
 - `gui_first_project_and_shortcuts.py` 验证空库从文件或文件夹建项目、取消导入，以及项目视图和文件视图的 F2、Shift+F2。
 - `gui_zip_import_storage.py` 验证 ZIP 与普通文件夹的导入选项、元数据还原，以及清理临时目录后原文件仍可打开。
+- `gui_import_field_policy.py` 验证逐项确认字段时取消整批，以及普通文件夹的导入选项。
+- `gui_welcome_restore.py` 验证欢迎页恢复进度、失败重试及后台线程退出。
+- `gui_search_history_edit.py` 验证慢速输入、中文输入法、确认搜索和关闭窗口时保存的历史。
+- `gui_file_label_editing.py` 和 `gui_files_size_sort.py` 验证两种文件视图中各列的双击行为与大小排序。
+- `gui_files_added_time.py` 验证时区、秒和小数秒排序；`gui_llm_tasks_panel.py` 使用合成任务验证刷新后保留选中任务及详情。
+- `gui_worker_progress.py` 通过慢速任务验证取消、Esc 和关闭父窗时的进度与收尾。
+- `gui_delete_retry.py` 使用临时库和模拟回收操作验证被占用文件、空逻辑目录、部分失败与重试。
+- `gui_recent_library_recovery.py` 使用临时配置和测试库验证外置活动库断开、重连与取消切换。
+- `gui_import_scan.py` 验证真实菜单快捷键、后台解包、取消和清理；`gui_project_selection_sync.py` 和 `gui_file_selection_sync.py` 验证取消选择后各操作的目标。
+- `gui_export_options.py` 和 `gui_export_results.py` 验证单项和批量导出选项、实际输出、失败明细与取消清理。
 - `gui_search_feedback.py` 验证长查询的窗口布局、语法错误时持续显示的提示，以及零命中后的清除筛选入口。
 - `gui_project_suggestion_review.py` 验证保存、取消、并发更新和事务回滚时字段与审阅状态的一致性。以上脚本均使用独立临时库。
 

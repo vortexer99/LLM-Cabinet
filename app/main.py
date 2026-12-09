@@ -139,7 +139,7 @@ def main() -> int:
     else:
         library_root, stale_active = _resolve_active_library_root(cabinet)
     if library_root is None:
-        # active 不可用 + 没有可降级的有效 recent → 弹 Welcome 让用户重新选
+        # 上次活动库不可用时必须让用户选择，不能静默打开其它最近库。
         chosen = _run_welcome(cabinet, stale_active=stale_active)
         if chosen is None:
             return 0  # 用户退出
@@ -267,20 +267,21 @@ def _resolve_active_library_root(
 
     解析顺序：
     1. ``cabinet.active_library`` 可用 → 直接返回它
-    2. ``recent_libraries`` 里第一个可用的 → 返回它（同时把原 active 记为 stale）
-    3. 都不可用 → 返回 ``(None, stale_active)`` 让上层弹 Welcome
+    2. 已登记的活动库不可用 → 返回 ``(None, stale_active)``，让用户重连或重选
+    3. 没有登记活动库时，才尝试 ``recent_libraries`` 里第一个可用的库
     """
     stale_active: Optional[Path] = None
 
     # 1. 试 active
     if cabinet.active_library is not None:
+        ap = Path(cabinet.active_library)
         try:
-            ap = Path(cabinet.active_library)
             if is_library_dir(ap):
                 return (ap, None)
-            stale_active = ap
         except Exception:
-            stale_active = None
+            log.warning("检查上次活动库失败：%s", ap, exc_info=True)
+        # 外置盘暂时断开也应保留用户的选择，不自动切到其它库并覆盖 active。
+        return (None, ap)
 
     # 2. 试 recent（按 last_opened 倒序，已是 cabinet.recent_libraries 的现有顺序）
     for h in cabinet.recent_libraries:

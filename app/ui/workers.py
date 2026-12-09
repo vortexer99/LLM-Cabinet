@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtWidgets import QProgressDialog, QWidget
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtWidgets import QProgressDialog, QPushButton, QWidget
 
 from ..utils import OperationCancelled
 
@@ -60,6 +60,88 @@ class FileOpWorker(QThread):
         self.finished_ok.emit(result)
 
 
+class _FileOpProgressDialog(QProgressDialog):
+    """关闭只请求取消，线程退出前始终保留模态窗口。"""
+
+    cancel_requested = Signal()
+
+    def __init__(self, label: str, parent: QWidget, *, cancellable: bool) -> None:
+        super().__init__(label, None, 0, 0, parent)
+        self._cancellable = cancellable
+        self._cancel_requested = False
+        self._finished = False
+        self._cancel_button: QPushButton | None = None
+        if cancellable:
+            button = QPushButton("取消", self)
+            self.setCancelButton(button)
+            # QProgressDialog 的默认点击连接会先隐藏窗口；改为只发请求。
+            button.clicked.disconnect()
+            button.clicked.connect(self._request_cancel)
+            self._cancel_button = button
+        parent.installEventFilter(self)
+
+    def _request_cancel(self) -> None:
+        if self._finished or not self._cancellable or self._cancel_requested:
+            return
+        self._cancel_requested = True
+        if self._cancel_button is not None:
+            self._cancel_button.setEnabled(False)
+            self._cancel_button.setText("正在取消…")
+        self.setLabelText("正在取消，请稍候…")
+        self.setRange(0, 0)
+        self.cancel_requested.emit()
+
+    def cancel(self) -> None:
+        self._request_cancel()
+
+    def reject(self) -> None:
+        if self._finished:
+            super().reject()
+        else:
+            self._request_cancel()
+
+    def done(self, result: int) -> None:
+        if self._finished:
+            super().done(result)
+        else:
+            self._request_cancel()
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_Escape:
+            # QProgressDialog 安装了直接触发 canceled 的 Esc 快捷键，必须先
+            # 接管快捷键再交给 keyPressEvent，否则会绕过取消等待状态而隐藏。
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape and not self._finished:
+            self._request_cancel()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if self._finished:
+            super().closeEvent(event)
+        else:
+            event.ignore()
+            self._request_cancel()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.parentWidget() and event.type() == QEvent.Close and not self._finished:
+            self._request_cancel()
+            event.ignore()
+            return True
+        return super().eventFilter(watched, event)
+
+    def finish(self) -> None:
+        self._finished = True
+        self.parentWidget().removeEventFilter(self)
+        self.reset()
+        self.close()
+
+
 def run_with_progress(
     parent: QWidget,
     title: str,
@@ -76,7 +158,7 @@ def run_with_progress(
     对话框 WindowModal：运行期间主窗口输入被挡住（防重入）。
     ``cancellable=False`` 时不提供取消按钮（如备份打包，中途取消会留残包）。
     """
-    prog = QProgressDialog(label, "取消" if cancellable else None, 0, 0, parent)
+    prog = _FileOpProgressDialog(label, parent, cancellable=cancellable)
     prog.setWindowTitle(title)
     prog.setWindowModality(Qt.WindowModal)
     prog.setMinimumDuration(0)
@@ -86,9 +168,11 @@ def run_with_progress(
 
     worker = FileOpWorker(fn, parent)
     if cancellable:
-        prog.canceled.connect(worker.request_cancel)
+        prog.cancel_requested.connect(worker.request_cancel)
 
     def _on_progress(done: int, total: int, name: str) -> None:
+        if prog._cancel_requested:
+            return  # 排队中的进度信号不能覆盖「正在取消」提示。
         if total > 0:
             prog.setMaximum(total)
         prog.setValue(min(done, prog.maximum()))
@@ -96,30 +180,35 @@ def run_with_progress(
             prog.setLabelText(name)
 
     def _close() -> None:
-        prog.reset()
-        prog.close()
-        worker.deleteLater()
+        prog.finish()
 
     worker.progress.connect(_on_progress)
 
-    def _done(result) -> None:
-        _close()
-        if on_done is not None:
-            on_done(result)
+    # 结果信号发出时 run() 可能尚未返回。等 finished 再收尾，避免回调关闭
+    # 父窗口（或 deleteLater）时销毁仍在运行的 QThread。
+    outcome: tuple[str, Any] | None = None
 
-    def _cancel() -> None:
+    def _record(kind: str, value=None) -> None:
+        nonlocal outcome
+        outcome = (kind, value)
+
+    def _finish() -> None:
         _close()
-        if on_cancel is not None:
+        if outcome is None:
+            return
+        kind, value = outcome
+        if kind == "done" and on_done is not None:
+            on_done(value)
+        elif kind == "cancel" and on_cancel is not None:
             on_cancel()
+        elif kind == "fail" and on_error is not None:
+            on_error(value)
 
-    def _fail(msg: str) -> None:
-        _close()
-        if on_error is not None:
-            on_error(msg)
-
-    worker.finished_ok.connect(_done)
-    worker.cancelled.connect(_cancel)
-    worker.failed.connect(_fail)
+    worker.finished_ok.connect(lambda result: _record("done", result))
+    worker.cancelled.connect(lambda: _record("cancel"))
+    worker.failed.connect(lambda msg: _record("fail", msg))
+    worker.finished.connect(_finish)
+    worker.finished.connect(worker.deleteLater)
     worker.start()
     return worker
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -77,6 +78,7 @@ class ExportResult:
     n_files_referenced: int = 0             # 仅记录路径（link 模式且未勾选复制）
     total_bytes: int = 0                    # 复制文件的总字节数
     warnings: list[str] = field(default_factory=list)
+    n_files_failed: int = 0                 # 请求复制但失败的文件（仍在清单中）
 
 
 # =============================================================================
@@ -161,12 +163,13 @@ def _copy_file_safely(src: Path, dst: Path) -> tuple[bool, int, str | None]:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         return True, dst.stat().st_size, None
-    except FileNotFoundError:
-        return False, 0, f"文件不存在：{src}"
-    except PermissionError as e:
-        return False, 0, f"权限不足，跳过：{src} ({e})"
-    except OSError as e:
-        return False, 0, f"复制失败 {src}: {e}"
+    except OSError as exc:
+        detail = f"源路径：{src}\n目标路径：{dst}\n失败阶段：复制到导出包\n异常：{type(exc).__name__}: {exc}"
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            detail += f"\n未能清理部分副本，保留在 {dst}：{type(cleanup_error).__name__}: {cleanup_error}"
+        return False, 0, detail
 
 
 # =============================================================================
@@ -203,11 +206,21 @@ def export_project(
     else:
         sub = unique_dirname(options.target_root, safe_title)
         target_dir = options.target_root / sub
-    # metadata_only 模式不需要 files/ 子目录
-    if options.mode == "package":
-        target_dir.mkdir(parents=True, exist_ok=False)
-    else:
-        target_dir.mkdir(parents=True, exist_ok=False)
+    target_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        return _write_package(repo, library, project, options, target_dir, safe_title, progress)
+    except Exception as exc:
+        try:
+            shutil.rmtree(target_dir)
+        except OSError as cleanup_error:
+            raise OSError(f"导出中断：{type(exc).__name__}: {exc}\n部分结果保留在 {target_dir}："
+                          f"{type(cleanup_error).__name__}: {cleanup_error}") from exc
+        raise
+
+
+def _write_package(repo: Repository, library: Library, project: Project, options: ExportOptions,
+                   target_dir: Path, safe_title: str, progress: Callable[[int, int, str], None] | None) -> ExportResult:
+    """在此次导出创建的目录中写入元数据、文件和可选 ZIP。"""
 
     result = ExportResult(project_dir=target_dir)
 
@@ -259,8 +272,6 @@ def export_project(
                     dst_name = f"{stem}_{f.id}{suffix}"
                     dst_path = files_subdir / dst_name
 
-                # 确保父目录存在
-                dst_path.parent.mkdir(parents=True, exist_ok=True)
                 ok, size, warn = _copy_file_safely(original_abs, dst_path)
                 if ok:
                     # 记录导出后的相对路径
@@ -273,8 +284,8 @@ def export_project(
                     result.total_bytes += size
                 else:
                     if warn:
-                        result.warnings.append(warn)
-                    result.n_files_referenced += 1
+                        result.warnings.append(f"文件 ID：{f.id}；名称：{src_name}\n{warn}")
+                    result.n_files_failed += 1
             else:
                 result.n_files_referenced += 1
 
@@ -299,7 +310,7 @@ def export_project(
                 except OperationCancelled:
                     raise  # task #36：取消语义要穿透到 worker
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).exception("导出进度更新失败")
 
         _write_json(target_dir / "files.json", {"preserve_structure": options.preserve_structure, "files": file_entries})
 
@@ -310,18 +321,32 @@ def export_project(
     # ---- ZIP 打包 ----
     if options.mode == "package" and options.export_format == "zip":
         import zipfile
-        zip_name = unique_filename(
-            options.target_root,
-            f"{safe_title}_{datetime.now().strftime('%Y%m%d')}.zip",
-        )
-        zip_path = options.target_root / zip_name
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fpath in target_dir.rglob("*"):
-                if fpath.is_file():
-                    arcname = fpath.relative_to(target_dir)
-                    zf.write(fpath, arcname)
-        # 删除临时目录
-        shutil.rmtree(target_dir)
+        zip_base = f"{safe_title}_{datetime.now().strftime('%Y%m%d')}.zip"
+        while True:
+            zip_path = options.target_root / unique_filename(options.target_root, zip_base)
+            try:
+                stream = zip_path.open("xb")
+                break
+            except FileExistsError:
+                continue
+        try:
+            with stream, zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zf:
+                for fpath in target_dir.rglob("*"):
+                    if fpath.is_file():
+                        if progress is not None:
+                            progress(0, 0, f"打包 {fpath.name}")
+                        zf.write(fpath, fpath.relative_to(target_dir))
+        except Exception as exc:
+            try:
+                zip_path.unlink()
+            except OSError as cleanup_error:
+                raise OSError(f"ZIP 未完成：{type(exc).__name__}: {exc}\n部分 ZIP 保留在 {zip_path}："
+                              f"{type(cleanup_error).__name__}: {cleanup_error}") from exc
+            raise
+        try:
+            shutil.rmtree(target_dir)
+        except OSError as exc:
+            result.warnings.append(f"ZIP 已生成：{zip_path}\n未能清理打包目录 {target_dir}：{type(exc).__name__}: {exc}")
         result.project_dir = zip_path
 
     return result
@@ -500,6 +525,8 @@ def _build_readme(project: Project, fields: list, result: ExportResult, files: l
     lines.append("")
     lines.append(f"- 复制文件：{result.n_files_copied} 个")
     lines.append(f"- 仅引用（未复制）：{result.n_files_referenced} 个")
+    if result.n_files_failed:
+        lines.append(f"- 复制失败：{result.n_files_failed} 个")
     lines.append(f"- 复制字节数：{_human_size(result.total_bytes)}")
     if result.warnings:
         lines.append("")

@@ -71,9 +71,13 @@ def load_prefs(raw: str) -> dict[str, dict]:
     for k, v in prefs.items():
         if not isinstance(v, dict):
             continue
+        try:
+            width = int(v.get("width", 0))
+        except (TypeError, ValueError, OverflowError):
+            width = 0
         out[str(k)] = {
             "visible": bool(v.get("visible", True)),
-            "width": int(v.get("width", 0)) or 0,
+            "width": width if 0 < width <= 1048575 else 0,
         }
     return out
 

@@ -345,10 +345,11 @@ import zipfile  # 标准库即可，不引第三方
 ### T1 导出选项
 - [ ] 「导出为独立包」→ 正常生成 project.json + files.json + files/
 - [ ] 「仅导出项目元数据」→ 仅 project.json，无 files/、无 files.json
-- [ ] 「ZIP 打包」→ 生成 .zip，内含完整目录结构
+- [x] 「ZIP 打包」→ 生成 .zip，内含完整目录结构
 - [ ] 「保留目录结构」→ files/ 下出现子目录，文件名无 `_<id>` 后缀
 - [ ] 「拍平」→ files/ 下全部平铺，文件名带 `<name>_<id>` 后缀，且 files.json 的 subfolder 仍正确
-- [ ] 不勾 README → 无 README.md
+- [x] 不勾 README → 无 README.md
+- [x] 单项、批量选项传至实际导出器；仅元数据模式可勾选空项目；取消时清理未完成输出，结果可查看完整失败清单。
 - [ ] 勾 LLM 历史 → project.json 含 llm_history
 - [ ] 🔗链接模式封面文件，即使不勾"复制链接文件"，封面仍被复制进包
 
@@ -360,7 +361,7 @@ import zipfile  # 标准库即可，不引第三方
 
 ### T3 导入增强
 - [ ] 拖 ZIP 到主窗口 → 解包并弹导入对话框；拖文件夹仍走原批量导入
-- [ ] 菜单/工具栏「导入项目包」可选 ZIP 或目录
+- [x] 工具菜单「导入项目包」可选 ZIP 或目录，取消后直接返回
 - [ ] 导入后封面正确显示（cover_file_id 已按新 id 重映射）
 - [ ] 软件生成的封面快照导入后 `origin='generated'` 被保留（不退化成普通用户文件）
 - [ ] 拍平结构的包导入后，目录树按 files.json 的 subfolder 正确还原

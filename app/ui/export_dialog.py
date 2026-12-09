@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +40,7 @@ class ExportDialog(QDialog):
     ):
         super().__init__(parent)
         self.setMinimumWidth(520)
+        self.resize(560, min(700, max(360, self.screen().availableGeometry().height() - 100)))
 
         self._project = project  # 单项目模式
         self._projects = projects  # 批量模式 [(pid, title, n_files), ...]
@@ -47,7 +49,7 @@ class ExportDialog(QDialog):
 
         is_batch = projects is not None
         if is_batch:
-            self._init_batch_ui()
+            self._init_batch_ui(last_export_dir)
         else:
             self._init_single_ui(last_export_dir)
 
@@ -71,15 +73,13 @@ class ExportDialog(QDialog):
         self._add_location_ui(v, last_export_dir)
 
         # 选项区
-        self._add_options_ui(v)
-
-        v.addStretch(1)
+        self._add_export_mode_ui(v)
 
         # 按钮
         self._add_buttons(v, "📤  执行导出")
 
     # ============================================================ batch export UI
-    def _init_batch_ui(self) -> None:
+    def _init_batch_ui(self, last_export_dir: str) -> None:
         """批量导出 UI。"""
         self.setWindowTitle(f"批量导出（{len(self._projects)} 个项目）")
 
@@ -87,15 +87,14 @@ class ExportDialog(QDialog):
         v.setSpacing(10)
 
         # 提示
-        hint = QLabel(f"将导出以下项目到所选目录，每个项目一个子文件夹：")
+        hint = QLabel("选择要导出的项目，每个项目独立保存：")
         v.addWidget(hint)
 
         # 项目列表（CheckBox）
-        from PySide6.QtWidgets import QScrollArea, QVBoxLayout, QCheckBox, QFrame
-
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumHeight(150)
+        scroll.setMinimumHeight(100)
+        scroll.setMaximumHeight(180)
         scroll_widget = QWidget()
         scroll_layout = QVBoxLayout(scroll_widget)
         scroll_layout.setSpacing(4)
@@ -106,10 +105,10 @@ class ExportDialog(QDialog):
             cb.setChecked(n_files > 0)  # 默认勾选有文件的
             if n_files == 0:
                 cb.setEnabled(False)  # 空项目灰显
-                cb.setToolTip("空项目无法导出")
+                cb.setToolTip("无文件；选择「仅导出项目元数据」后可导出。")
             else:
                 self._selected_project_indices.add(i)
-                cb.stateChanged.connect(lambda state, idx=i: self._on_project_toggled(idx, state))
+            cb.stateChanged.connect(lambda state, idx=i: self._on_project_toggled(idx, state))
             self._project_checkboxes.append(cb)
             scroll_layout.addWidget(cb)
 
@@ -117,13 +116,10 @@ class ExportDialog(QDialog):
         v.addWidget(scroll)
 
         # 导出位置
-        last_dir = ""
-        self._add_location_ui(v, last_dir)
+        self._add_location_ui(v, last_export_dir)
 
         # 导出模式（task #28 T1 扩展）
         self._add_export_mode_ui(v)
-
-        v.addStretch(1)
 
         # 按钮
         self._add_buttons(v, f"📤  导出 {len(self._selected_project_indices)} 个项目")
@@ -153,37 +149,24 @@ class ExportDialog(QDialog):
         loc_row.addWidget(btn_browse)
         v.addLayout(loc_row)
 
-    def _add_options_ui(self, v: QVBoxLayout) -> None:
-        """添加选项 UI（单项目模式）。"""
-        gb = QGroupBox("选项")
-        gv = QVBoxLayout(gb)
-        gv.setContentsMargins(10, 8, 10, 8)
-        gv.setSpacing(4)
-
-        self.chk_copy_link = QCheckBox(
-            "复制链接模式（🔗）的原始文件到导出目录"
-        )
-        self.chk_copy_link.setChecked(True)
-        self.chk_copy_link.setToolTip(
-            "勾选（推荐）：导出包自包含，可拷贝/迁移到其它机器后完整恢复。\n"
-            "不勾选：链接文件仅在 files.json 中记录其原绝对路径，体积小但依赖原机器。\n\n"
-            "仓储模式（📦）文件总是会被复制（它们本就是库内副本）。"
-        )
-        gv.addWidget(self.chk_copy_link)
-
-        v.addWidget(gb)
-
     def _add_export_mode_ui(self, v: QVBoxLayout) -> None:
-        """添加导出模式 UI（批量模式，task #28 T1 扩展）。"""
+        """单项目和批量共用导出选项，窄小窗口内可滚动操作。"""
+        self._options_scroll = QScrollArea()
+        self._options_scroll.setWidgetResizable(True)
+        self._options_scroll.setMinimumHeight(180)
+        options_widget = QWidget()
+        body = QVBoxLayout(options_widget)
+        body.setContentsMargins(0, 0, 4, 0)
         # 导出模式
         mode_gb = QGroupBox("导出模式")
         mode_v = QVBoxLayout(mode_gb)
         self.radio_package = QRadioButton("导出为独立包（包含 files/）")
         self.radio_package.setChecked(True)
         self.radio_metadata = QRadioButton("仅导出项目元数据（project.json）")
+        self.radio_metadata.setToolTip("在项目子目录中只写 project.json，不复制文件或生成 README。")
         mode_v.addWidget(self.radio_package)
         mode_v.addWidget(self.radio_metadata)
-        v.addWidget(mode_gb)
+        body.addWidget(mode_gb)
 
         # 导出格式
         format_gb = QGroupBox("导出格式")
@@ -193,7 +176,8 @@ class ExportDialog(QDialog):
         self.radio_zip = QRadioButton("ZIP 打包（便于分享）")
         format_v.addWidget(self.radio_directory)
         format_v.addWidget(self.radio_zip)
-        v.addWidget(format_gb)
+        body.addWidget(format_gb)
+        self._format_group = format_gb
 
         # 文件结构
         structure_gb = QGroupBox("文件目录结构")
@@ -203,20 +187,43 @@ class ExportDialog(QDialog):
         self.radio_flat = QRadioButton("拍平到 files/（所有文件平铺）")
         structure_v.addWidget(self.radio_preserve)
         structure_v.addWidget(self.radio_flat)
-        v.addWidget(structure_gb)
+        body.addWidget(structure_gb)
+        self._structure_group = structure_gb
 
         # 选项
         opts_gb = QGroupBox("内容选项")
         opts_v = QVBoxLayout(opts_gb)
         self.chk_readme = QCheckBox("包含 README.md")
         self.chk_readme.setChecked(True)
-        self.chk_llm_history = QCheckBox("包含 LLM 任务历史")
         self.chk_copy_link = QCheckBox("复制链接(🔗)文件")
         self.chk_copy_link.setChecked(True)
+        self.chk_copy_link.setToolTip(
+            "勾选后导出包自包含，可跨机器恢复。\n"
+            "不勾选时仅记录链接文件的原绝对路径，依赖原机器。\n"
+            "仓储文件和封面始终复制。"
+        )
         opts_v.addWidget(self.chk_readme)
-        opts_v.addWidget(self.chk_llm_history)
         opts_v.addWidget(self.chk_copy_link)
-        v.addWidget(opts_gb)
+        body.addWidget(opts_gb)
+        self._content_group = opts_gb
+        body.addStretch(1)
+        self._options_scroll.setWidget(options_widget)
+        v.addWidget(self._options_scroll, 1)
+        self.radio_metadata.toggled.connect(self._on_mode_changed)
+
+    def _on_mode_changed(self, metadata_only: bool) -> None:
+        """仅元数据模式只产生 project.json 目录，不提供文件包专属选项。"""
+        self._format_group.setEnabled(not metadata_only)
+        self._structure_group.setEnabled(not metadata_only)
+        self._content_group.setEnabled(not metadata_only)
+        if metadata_only:
+            self.radio_directory.setChecked(True)
+        if self._projects is not None:
+            for checkbox, (_pid, _title, n_files) in zip(self._project_checkboxes, self._projects):
+                if n_files == 0:
+                    if not metadata_only:
+                        checkbox.setChecked(False)
+                    checkbox.setEnabled(metadata_only)
 
     def _add_buttons(self, v: QVBoxLayout, btn_text: str) -> None:
         """添加按钮。"""
@@ -233,11 +240,11 @@ class ExportDialog(QDialog):
         return Path(self.ed_dir.text().strip()).expanduser()
 
     def copy_link_files(self) -> bool:
-        return self.chk_copy_link.isChecked()
+        return self.mode() == "package" and self.chk_copy_link.isChecked()
 
     def selected_projects(self) -> list[int]:
         """返回选中的项目索引列表。"""
-        return list(self._selected_project_indices)
+        return sorted(self._selected_project_indices)
 
     # task #28 T1 扩展
     def mode(self) -> str:
@@ -260,11 +267,11 @@ class ExportDialog(QDialog):
 
     def include_readme(self) -> bool:
         """是否包含 README"""
-        return getattr(self, 'chk_readme', QCheckBox()).isChecked()
+        return self.mode() == "package" and self.chk_readme.isChecked()
 
     def include_llm_history(self) -> bool:
-        """是否包含 LLM 历史"""
-        return getattr(self, 'chk_llm_history', QCheckBox()).isChecked()
+        """导出器暂未实现 LLM 历史，兼容调用方且不暴露无效选项。"""
+        return False
 
     # ============================================================ slots
     def _on_browse(self) -> None:

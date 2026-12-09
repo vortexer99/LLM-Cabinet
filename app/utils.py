@@ -364,9 +364,9 @@ def open_with_default_app(path: str | Path) -> None:
     if sys.platform == "win32":
         os.startfile(p)  # type: ignore[attr-defined]
     elif sys.platform == "darwin":
-        os.system(f'open "{p}"')
+        subprocess.Popen(["open", p], close_fds=True)
     else:
-        os.system(f'xdg-open "{p}"')
+        subprocess.Popen(["xdg-open", p], close_fds=True)
 
 
 def reveal_in_explorer(path: str | Path) -> None:

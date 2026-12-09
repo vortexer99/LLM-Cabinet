@@ -8,6 +8,7 @@ import json
 import logging
 import time
 import shutil
+import stat
 import warnings
 from pathlib import Path
 
@@ -67,12 +68,18 @@ from ..utils import (
     move_to_trash,
     open_with_default_app,
     reveal_in_explorer,
+    utc_to_local_str,
 )
 from .cover_cache import get_cover
+from .delete_operations import deletion_error, remove_file_records, rollback_deletion
 from .dialogs import ask_yes_no_cancel, confirm, error, info, warn
 from .dnd import FILE_PATH_ROLE, FilesTableDnD, ProjectFileTree
 from .export_dialog import ExportDialog
-from .file_sorting import FileTreeItem, RAW_NAME_ROLE, natural_name_key
+from .file_sorting import (
+    FILE_ADDED_AT_ROLE, FILE_SIZE_ROLE, FileTreeItem, RAW_NAME_ROLE,
+    file_added_at_sort_key, file_added_at_value, file_size_sort_key,
+    natural_name_key, parse_file_added_at,
+)
 from .files_table_columns import (
     COLUMNS as FILES_COLUMNS,
     SETTING_KEY as FILES_COLUMNS_SETTING_KEY,
@@ -82,7 +89,7 @@ from .files_table_columns import (
     resolve_pref as files_resolve_pref,
 )
 from .palette import current as _current_palette
-from .widgets import NoElideDelegate
+from .widgets import FileLabelDelegate
 from .preview import PreviewPanel
 from .project_tags import ProjectTagsWidget
 from .project_card import (
@@ -107,10 +114,12 @@ def _file_operation_error(
 ) -> str:
     """统一保留失败文件、完整路径、阶段和原始异常，供结果详情与日志使用。"""
     detail = (
-        f"文件 ID：{file.id}；名称：{file.label or Path(file.path).name}\n"
+        f"文件 ID：{file.id}；名称：{Path(file.path).name}\n"
         f"源路径：{source}\n目标路径：{target}\n"
         f"失败阶段：{stage}\n异常：{type(exc).__name__}: {exc}"
     )
+    if file.label:
+        detail += f"\n文件说明：{file.label}"
     if outcome:
         detail += f"\n处理结果：{outcome}"
     logger.error("文件操作失败：%s", detail, exc_info=(type(exc), exc, exc.__traceback__))
@@ -260,7 +269,7 @@ class FilesPanelMixin:
         self.tbl_files.setAlternatingRowColors(True)
         # 文件名过长时直接截断显示，不显示省略号
         self.tbl_files.setTextElideMode(Qt.ElideNone)
-        self._no_elide_delegate = NoElideDelegate(self.tbl_files)
+        self._no_elide_delegate = FileLabelDelegate(self.tbl_files)
         self.tbl_files.setItemDelegate(self._no_elide_delegate)
         self.tbl_files.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tbl_files.setEditTriggers(
@@ -348,6 +357,7 @@ class FilesPanelMixin:
         dlg.finished.connect(self._attach_files_panel)
         dlg.show()
         self._files_detach_window = dlg
+        self.file_browser_action.setEnabled(False)
 
         self._btn_detach_files.setText("⇲")
         self._btn_detach_files.setToolTip("收回到主窗口")
@@ -358,6 +368,7 @@ class FilesPanelMixin:
             return
         dlg = self._files_detach_window
         self._files_detach_window = None
+        self.file_browser_action.setEnabled(True)
 
         try:
             dlg.finished.disconnect(self._attach_files_panel)
@@ -408,18 +419,10 @@ class FilesPanelMixin:
 
     def _set_files_view_mode(self, mode: str, pid: int | None) -> None:
         """设置文件表视图模式并刷新。"""
-        self._files_view_mode = mode
-
-        # 更新按钮图标
-        self._btn_view_mode.setText("📋" if mode == "flat" else "🌲")
-
-        # 持久化
-        if pid is not None:
-            self.repo.set_project_setting(pid, "files_view_mode", mode)
-
-        # 刷新
-        if pid is not None:
-            self._show_project(self.repo.get_project(pid))
+        if pid is None:
+            return
+        self.repo.set_project_setting(pid, "files_view_mode", mode)
+        self._show_project(self.repo.get_project(pid), preserve_preview=True)
 
 
     def _apply_files_columns_prefs(self, project_id: int | None) -> None:
@@ -443,14 +446,18 @@ class FilesPanelMixin:
             self._files_columns_loading = False
 
 
-    def _save_files_columns_prefs(self) -> None:
+    def _save_files_columns_prefs(self, *, reset_widths: bool = False) -> None:
         if self._current_project_id is None:
             return
+        previous = files_load_prefs(self.repo.get_project_setting(
+            int(self._current_project_id), FILES_COLUMNS_SETTING_KEY, ""))
         prefs: dict[str, dict] = {}
         for i, col in enumerate(FILES_COLUMNS):
+            visible = not self.tbl_files.isColumnHidden(i)
+            width = self.tbl_files.columnWidth(i) if visible else files_resolve_pref(previous, col)[1]
             prefs[col.key] = {
-                "visible": not self.tbl_files.isColumnHidden(i),
-                "width": int(self.tbl_files.columnWidth(i)),
+                "visible": visible,
+                "width": col.default_width if reset_widths else width,
             }
         self.repo.set_project_setting(
             int(self._current_project_id),
@@ -463,7 +470,7 @@ class FilesPanelMixin:
         # 初始加载时不保存；用户拖动时才保存
         if getattr(self, "_files_columns_loading", False):
             return
-        if 0 <= logical_index < len(FILES_COLUMNS):
+        if _new > 0 and 0 <= logical_index < len(FILES_COLUMNS):
             self._save_files_columns_prefs()
 
 
@@ -506,14 +513,19 @@ class FilesPanelMixin:
         self._files_columns_loading = True
         try:
             for i, col in enumerate(FILES_COLUMNS):
-                self.tbl_files.setColumnHidden(i, False)
                 self.tbl_files.setColumnWidth(i, col.default_width)
         finally:
             self._files_columns_loading = False
-        self._save_files_columns_prefs()
+        self._save_files_columns_prefs(reset_widths=True)
 
 
     def _file_size_str(self, f: FileItem) -> str:
+        """大小使用易读单位显示；未知尺寸保留破折号。"""
+        size = self._file_size_bytes(f)
+        return _human_size(size) if size is not None else "—"
+
+
+    def _file_size_bytes(self, f: FileItem) -> int | None:
         """大小缓存有效期 1 秒；连续读取不 stat，外部变动最多延迟 1 秒反映。"""
         try:
             abs_path = self.library.resolve(f.path, f.is_relative)
@@ -521,26 +533,26 @@ class FilesPanelMixin:
             now = time.monotonic()
             ent = self._file_size_cache.get(key)
             if ent is not None and now - ent[0] < 1.0:
-                return ent[2]
+                return ent[1]
             st = abs_path.stat()
         except Exception:
             if "key" in locals():
                 self._file_size_cache.pop(key, None)
-            return "—"
+            return None
         s = _human_size(st.st_size)
         self._file_size_cache[key] = (now, st.st_size, s)
-        return s
+        return st.st_size
 
 
     @staticmethod
     def _fmt_added_at(added_at: str | None) -> str:
-        """添加时间显示串：'2026-06-10 18:34:08' → '2026-06-10 18:34'。"""
+        """与项目/任务一致显示本地时间；旧无效值原样保留以便识别。"""
         if not added_at:
             return "—"
-        try:
-            return added_at[:16] if len(added_at) >= 16 else added_at
-        except Exception:
-            return "—"
+        parsed = parse_file_added_at(added_at)
+        if parsed is None:
+            return added_at.strip() or "—"
+        return utc_to_local_str(parsed.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds"))
 
 
     def _load_explicit_subfolders(self, project_id: int | None) -> set[str]:
@@ -703,12 +715,14 @@ class FilesPanelMixin:
             item.setText(1, f.label)
             item.setText(2, "archive" if detect_kind(f.path) == "archive" else f.kind)
             item.setText(3, self._file_size_str(f))
+            item.setData(3, FILE_SIZE_ROLE, self._file_size_bytes(f))
             item.setText(4, self._fmt_added_at(f.added_at))
+            item.setData(4, FILE_ADDED_AT_ROLE, file_added_at_value(f.added_at))
             item.setText(5, "📦 仓储" if f.is_relative else "🔗 链接")
             item.setData(0, Qt.UserRole, f.id)
             item.setData(0, FILE_PATH_ROLE, str(self._resolve(f).absolute()))
             item.setData(0, Qt.UserRole + 2, f.subfolder or "")
-            # 文件节点默认不可编辑（label 编辑通过 _on_file_item_changed 控制）
+            # Qt 的可编辑标志作用于整行；delegate 仅放行说明列。
             item.setFlags(
                 (item.flags() | Qt.ItemIsDragEnabled | Qt.ItemIsEditable)
                 & ~Qt.ItemIsDropEnabled
@@ -758,11 +772,17 @@ class FilesPanelMixin:
             item.setText(1, f.label)
             item.setText(2, "archive" if detect_kind(f.path) == "archive" else f.kind)
             item.setText(3, self._file_size_str(f))
+            item.setData(3, FILE_SIZE_ROLE, self._file_size_bytes(f))
             item.setText(4, self._fmt_added_at(f.added_at))
+            item.setData(4, FILE_ADDED_AT_ROLE, file_added_at_value(f.added_at))
             item.setText(5, "📦 仓储" if f.is_relative else "🔗 链接")
             item.setData(0, Qt.UserRole, f.id)
             item.setData(0, FILE_PATH_ROLE, str(self._resolve(f).absolute()))
-            item.setFlags(item.flags() & ~Qt.ItemIsDropEnabled)
+            item.setData(0, Qt.UserRole + 2, f.subfolder or "")
+            item.setFlags(
+                (item.flags() | Qt.ItemIsDragEnabled | Qt.ItemIsEditable)
+                & ~Qt.ItemIsDropEnabled
+            )
 
             # task #41 T5：文件名列 hover 显示完整文件名（缺失时追加说明）
             tip0 = name
@@ -823,6 +843,10 @@ class FilesPanelMixin:
             col = key_to_col.get(sort_key, 0)
             if col == 0:
                 return natural_name_key(item.data(0, RAW_NAME_ROLE) or item.text(0))
+            if sort_key == "size":
+                return file_size_sort_key(item, descending)
+            if sort_key == "added_at":
+                return file_added_at_sort_key(item, descending)
             text = item.text(col) or ""
             return text.casefold()
 
@@ -842,7 +866,7 @@ class FilesPanelMixin:
 
             # 目录始终在前并按自然名称升序，文件遵循所选列及方向。
             dirs.sort(key=lambda n: natural_name_key(n.data(0, RAW_NAME_ROLE) or n.text(0)))
-            files.sort(key=_file_sort_value, reverse=descending)
+            files.sort(key=_file_sort_value, reverse=descending and sort_key not in ("size", "added_at"))
 
             # 重新放回
             for n in dirs:
@@ -1087,8 +1111,9 @@ class FilesPanelMixin:
 
 
     def _current_file_row_id(self) -> int | None:
+        """只返回实际选中的当前文件，排除取消选择后 Qt 保留的 current。"""
         it = self.tbl_files.currentItem()
-        if it is None:
+        if it is None or not it.isSelected():
             return None
         fid = it.data(0, Qt.UserRole)
         # 目录节点存 -1，文件节点存 file_id
@@ -1102,7 +1127,7 @@ class FilesPanelMixin:
         - 选中文件节点或无选中 → ""（顶层）
         """
         it = self.tbl_files.currentItem()
-        if it is None:
+        if it is None or not it.isSelected():
             return ""
         fid = it.data(0, Qt.UserRole)
         if fid is None or fid > 0:
@@ -1263,26 +1288,53 @@ class FilesPanelMixin:
         fid = item.data(0, Qt.UserRole)
         if fid is None or fid <= 0:
             return  # 目录节点或无效
-        if column != 1:  # 仅 label 列可编辑；其它列还原
-            self.tbl_files.blockSignals(True)
-            f = self.repo.get_file(fid)
-            if f and column == 0:
-                name = Path(f.path).name
-                kind_icons = {"image": "🖼", "video": "🎬", "pdf": "📄", "doc": "📝",
-                              "code": "💻", "archive": "🗜", "other": "📦"}
-                display_kind = "archive" if detect_kind(f.path) == "archive" else f.kind
-                item.setText(0, f"{kind_icons.get(display_kind, '📦')}  {name}")
-            elif f and column == 2:
-                item.setText(2, "archive" if detect_kind(f.path) == "archive" else f.kind)
-            elif f and column == 3:
-                item.setText(3, "📦 仓储" if f.is_relative else "🔗 链接")
-            self.tbl_files.blockSignals(False)
-            return
         f = self.repo.get_file(fid)
         if not f:
             return
-        f.label = item.text(1)
-        self.repo.update_file(f)
+        if column != 1:  # 仅 label 列可编辑；其它列还原
+            kind_icons = {"image": "🖼", "video": "🎬", "pdf": "📄", "doc": "📝",
+                          "code": "💻", "archive": "🗜", "other": "📦"}
+            display_kind = "archive" if detect_kind(f.path) == "archive" else f.kind
+            warn_prefix = "⚠ " if f.missing else ""
+            values = {
+                0: f"{warn_prefix}{kind_icons.get(display_kind, '📦')}  {Path(f.path).name}",
+                2: display_kind,
+                3: self._file_size_str(f),
+                4: self._fmt_added_at(f.added_at),
+                5: "📦 仓储" if f.is_relative else "🔗 链接",
+            }
+            if column in values:
+                blocked = self.tbl_files.blockSignals(True)
+                try:
+                    item.setText(column, values[column])
+                finally:
+                    self.tbl_files.blockSignals(blocked)
+            return
+        original = f.label
+        if not self._save_file_label(f, item.text(1)):
+            blocked = self.tbl_files.blockSignals(True)
+            try:
+                item.setText(1, original)
+            finally:
+                self.tbl_files.blockSignals(blocked)
+
+    def _save_file_label(self, file: FileItem, label: str) -> bool:
+        """保存说明时同步预览上下文；失败时显示原始错误和用户输入。"""
+        if file.label == label:
+            return True
+        file.label = label
+        try:
+            self.repo.update_file(file)
+        except Exception as exc:
+            rollback = _rollback_file_update(self.repo)
+            detail = _file_operation_error(file, self._resolve(file), "数据库文件记录", "保存文件说明", exc)
+            warn(self, "文件说明保存失败", "可从详情复制输入的说明，稍后重试。",
+                 detailed=f"输入的说明：{label}\n\n{detail}{rollback}")
+            return False
+        if file.id == self._current_file_id:
+            self.preview.set_file_context(file.id, label or Path(file.path).name)
+        self.statusBar().showMessage("已更新文件说明", 4000)
+        return True
 
 
     def _on_file_double_clicked(self, item: QTreeWidgetItem, col: int) -> None:
@@ -1292,17 +1344,7 @@ class FilesPanelMixin:
 
 
     def action_open_current_file(self) -> None:
-        fid = self._current_file_row_id()
-        if fid is None:
-            return
-        f = self.repo.get_file(fid)
-        if not f:
-            return
-        path = self._resolve(f)
-        if not path.exists():
-            warn(self, "提示", f"文件不存在：{path}")
-            return
-        open_with_default_app(path)
+        self._launch_current_file(reveal=False)
 
     def action_extract_archive(self) -> None:
         """将当前压缩包解压到本项目的同名子目录。"""
@@ -1311,15 +1353,37 @@ class FilesPanelMixin:
 
 
     def action_reveal_current_file(self) -> None:
+        self._launch_current_file(reveal=True)
+
+    def _launch_current_file(self, *, reveal: bool) -> None:
+        """打开或定位所选文件，保留路径与系统错误以便用户处理。"""
         fid = self._current_file_row_id()
         if fid is None:
             return
         f = self.repo.get_file(fid)
         if not f:
             return
-        path = self._resolve(f)
-        if path.exists():
-            reveal_in_explorer(path)
+        path = f.path
+        action = "定位文件" if reveal else "打开文件"
+        stage = "检查文件位置"
+        try:
+            path = self._resolve(f)
+            if stat.S_ISDIR(path.stat().st_mode):
+                raise IsADirectoryError("原文件位置现在是一个目录")
+            stage = "启动文件管理器" if reveal else "调用默认程序"
+            if reveal:
+                reveal_in_explorer(path)
+            else:
+                open_with_default_app(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if stage == "检查文件位置":
+                hint = "请检查磁盘或网络连接。文件若已移走，可在文件右键菜单选择「重关联到外部文件」。"
+            elif reveal:
+                hint = "请检查系统文件管理器是否可用。"
+            else:
+                hint = "请检查系统中是否已为这类文件设置默认打开程序。"
+            detail = _file_operation_error(f, path, "—", stage, exc)
+            warn(self, f"无法{action}", f"{path}\n{hint}", detailed=detail)
 
 
     def action_delete_files(self) -> None:
@@ -1348,7 +1412,7 @@ class FilesPanelMixin:
             if f and f not in files_to_delete:
                 files_to_delete.append(f)
 
-        if not files_to_delete:
+        if not files_to_delete and not dir_subfolders:
             return
 
         # 按存储方式分类
@@ -1381,35 +1445,52 @@ class FilesPanelMixin:
 
         if not confirm(
             self, "确认移除文件",
-            f"即将从项目中移除 {len(files_to_delete)} 个文件：",
+            (f"即将从项目中移除 {len(files_to_delete)} 个文件：" if files_to_delete
+             else f"即将移除 {len(dir_subfolders)} 个空逻辑目录："),
             informative="\n\n".join(parts),
             yes="移除", danger=True,
         ):
             return
 
-        # task #37：仓储文件进回收站；失败收集后统一汇报
-        delete_failures: list[str] = []
-        permanently_deleted: list[str] = []
-        for f in files_to_delete:
-            if f.is_relative:
-                try:
-                    if move_to_trash(self.library.resolve(f.path, True)) == "deleted":
-                        permanently_deleted.append(Path(f.path).name)
-                except OSError as e:
-                    delete_failures.append(f"{Path(f.path).name}：{e}")
-            if f.id is not None:
-                self.repo.delete_file(f.id)
+        result = remove_file_records(self.repo, self.library, files_to_delete, move_to_trash)
+        removed_directories = 0
         if self._current_project_id is not None:
-            self.repo.touch_project(self._current_project_id)
+            pid = self._current_project_id
+            try:
+                remaining = self.repo.list_files(pid)
+                removable = [sf for sf in dir_subfolders if not any(
+                    file.subfolder == sf or file.subfolder.startswith(sf + "/") for file in remaining
+                )]
+                explicit = self._load_explicit_subfolders(pid)
+                updated = {sf for sf in explicit if not any(
+                    sf == removed or sf.startswith(removed + "/") for removed in removable
+                )}
+                if updated != explicit:
+                    self._save_explicit_subfolders(pid, updated)
+                removed_directories = len(removable)
+                if result.removed_ids or removed_directories:
+                    self.repo.touch_project(pid)
+            except Exception as exc:
+                note = rollback_deletion(self.repo)
+                result.errors.append(deletion_error(
+                    f"项目 ID：{pid}；逻辑目录：{', '.join(dir_subfolders) or '—'}",
+                    f"项目 #{pid} 的显式逻辑目录设置", "项目设置与修改时间", "更新移除后的项目设置", exc,
+                    outcome="已成功移除的文件记录保持；未提交的目录设置保留，可重试。" + note,
+                ))
             self._show_project(self.repo.get_project(self._current_project_id))
-        if permanently_deleted:
-            delete_failures.append("回收站不可用，以下文件已永久删除：\n" + "\n".join(permanently_deleted))
-        if delete_failures:
-            warn(
-                self, "文件移除结果",
-                "文件记录已移除。以下磁盘操作失败或回退为永久删除，请查看明细。",
-                detailed="\n".join(delete_failures),
+        summary = (f"已移除文件记录：{len(result.removed_ids)} 个；"
+                   f"保留失败文件记录：{len(result.failed_ids)} 个；已移除逻辑目录：{removed_directories} 个。")
+        if result.errors:
+            summary += "\n失败项已保留，可排除故障后重试；完整路径和原因请查看详细信息。"
+        if result.permanent_deletions:
+            summary += f"\n回收站不可用，{len(result.permanent_deletions)} 个仓储文件已永久删除。"
+        if result.errors or result.permanent_deletions or len(files_to_delete) + len(dir_subfolders) > 1:
+            (warn if result.errors or result.permanent_deletions else info)(
+                self, "文件移除结果", summary,
+                detailed="\n\n".join(result.errors + result.permanent_deletions) or None,
             )
+        else:
+            self.statusBar().showMessage(summary, 5000)
 
 
     def _selected_dir_subfolders(self) -> list[str]:
@@ -1641,6 +1722,7 @@ class FilesPanelMixin:
         def _do(progress_cb, is_cancelled):
             results: list = []  # (file_id, source_path, new_abs_path)
             errors: list[str] = []
+            skipped = 0
             total = len(files)
             for i, f in enumerate(files):
                 if is_cancelled():
@@ -1655,7 +1737,14 @@ class FilesPanelMixin:
                     if not abs_src.exists():
                         raise FileNotFoundError(f"文件不存在：{abs_src}")
 
-                    # 目标路径（同名冲突自动加序号）
+                    # 先识别同一实际目录，避免把源自身当成重名冲突。
+                    # samefile 按文件系统判定，兼容 Windows 大小写和目录别名。
+                    stage = "检查目标位置"
+                    if abs_src.parent.samefile(target_dir):
+                        skipped += 1
+                        continue
+
+                    # 目标路径（不同目录中的同名文件仍自动加序号）
                     dst = target_dir / abs_src.name
                     j = 1
                     while dst.exists():
@@ -1668,7 +1757,7 @@ class FilesPanelMixin:
                 except Exception as e:
                     errors.append(_file_operation_error(f, abs_src, dst, stage, e))
             progress_cb(total, total, "")
-            return {"results": results, "errors": errors,
+            return {"results": results, "errors": errors, "skipped": skipped,
                     "cancelled": is_cancelled()}
 
         def _on_done(payload):
@@ -1691,8 +1780,11 @@ class FilesPanelMixin:
                         outcome=f"物理文件已移动，实际位置：{new_abs}；记录未完成更新，请重关联到此位置。" + rollback_note,
                     ))
 
-            unhandled = len(files) - moved - len(errors)
+            skipped = payload["skipped"]
+            unhandled = len(files) - moved - len(errors) - skipped
             lines = [f"✅ 已移动：{moved} 个"]
+            if skipped:
+                lines.append(f"⏭ 已在目标目录，未移动：{skipped} 个")
             if payload["cancelled"] and unhandled > 0:
                 lines.append(f"⏸ 已取消：{unhandled} 个未处理")
             if errors:
@@ -2087,10 +2179,13 @@ class FilesPanelMixin:
         if not ok:
             return
 
-        f.label = name.strip()
-        self.repo.update_file(f)
-        self._refresh_files_table()
-        self.statusBar().showMessage("已更新文件说明", 4000)
+        label = name.strip()
+        if self._save_file_label(f, label) and item is not None:
+            blocked = self.tbl_files.blockSignals(True)
+            try:
+                item.setText(1, label)
+            finally:
+                self.tbl_files.blockSignals(blocked)
 
 
     def action_rename_physical_file(self) -> None:
@@ -2228,7 +2323,7 @@ class FilesPanelMixin:
             info(self, "无法删除", "只能删除空文件夹。")
             return
         explicit = self._load_explicit_subfolders(pid)
-        explicit.discard(sf)
+        explicit = {folder for folder in explicit if folder != sf and not folder.startswith(sf + "/")}
         self._save_explicit_subfolders(pid, explicit)
         self._refresh_files_table()
         self.statusBar().showMessage(f"已删除空文件夹「{sf}」", 4000)
@@ -2429,7 +2524,7 @@ class FilesPanelMixin:
     def _files_f2_rename(self) -> None:
         """F2：目录节点 → 重命名文件夹；文件节点 → 编辑说明列（task #41 T4）。"""
         item = self.tbl_files.currentItem()
-        if item is None:
+        if item is None or not item.isSelected():
             return
         fid = item.data(0, Qt.UserRole)
         if fid is None:

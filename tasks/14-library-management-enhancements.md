@@ -120,6 +120,9 @@ ALTER TABLE files ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
 
 ### 恢复流程
 
+- [x] 欢迎页后台恢复时显示进度；成功后打开新库，失败后可查看源包、目标和异常，再次尝试。
+- [x] 备份中断保留旧包，恢复时保留嵌套空目录，安装失败可回滚已搬入目标的内容并重试。
+
 1. 选 zip → 选目标解压位置（默认 `~/CabinetLibs/<zip 文件名 stem>`）
 2. 如果目标目录非空 → 拒绝（不自动覆盖）
 3. 后台解压

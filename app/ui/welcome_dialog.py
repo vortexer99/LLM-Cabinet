@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -36,6 +37,10 @@ from PySide6.QtWidgets import (
 
 from ..cabinet import CabinetConfig, is_library_dir
 from .dialogs import error, info, warn
+from .workers import run_with_progress
+
+
+logger = logging.getLogger(__name__)
 
 
 # 对话框返回值（QDialog.DialogCode 自定义复用）
@@ -70,6 +75,8 @@ class WelcomeDialog(QDialog):
         self.setMinimumSize(700, 720)
         self.cabinet_config = cabinet_config
         self.opened_path: Optional[Path] = None
+        self._restore_running = False
+        self._restore_controls: list[tuple[QWidget, bool]] = []
         # 上次活动库失效时，UI 角落显示提示
         self._stale_active: Optional[Path] = stale_active
 
@@ -127,7 +134,8 @@ class WelcomeDialog(QDialog):
             warn = QLabel(
                 f"<span style='color:#c14545'>⚠ 上次打开的库已不可用："
                 f"<code>{stale_active}</code><br/>"
-                "可能被移动 / 删除 / 损坏。请在下方重新选择。</span>"
+                "可能被移动 / 删除 / 损坏，或外置磁盘尚未连接。"
+                "重新连接后可直接重试下方条目，也可重新选择库。</span>"
             )
             warn.setTextFormat(Qt.RichText)
             warn.setWordWrap(True)
@@ -172,13 +180,11 @@ class WelcomeDialog(QDialog):
                     self._stale_active is not None
                     and h.path.resolve() == self._stale_active.resolve()
                 )
-                tag = "  ⚠ 不可用" if stale else ""
+                tag = "  ⚠ 上次不可用" if stale else ""
                 # 一行：名字 — 路径
                 it = QListWidgetItem(f"{h.display_name}  —  {h.path}{tag}")
                 it.setData(Qt.UserRole, str(h.path))
                 it.setToolTip(str(h.path))
-                if stale:
-                    it.setFlags(it.flags() & ~Qt.ItemIsEnabled)
                 self.lst_recent.addItem(it)
             self.lst_recent.itemDoubleClicked.connect(
                 lambda _it: self._on_open_recent_clicked()
@@ -225,6 +231,7 @@ class WelcomeDialog(QDialog):
         b_restore.setDefault(False)
         b_restore.setStyleSheet(BTN_QSS)
         b_restore.clicked.connect(self._on_restore_from_backup)
+        self._restore_button = b_restore
         outer.addWidget(b_restore)
 
         outer.addStretch(1)
@@ -244,6 +251,37 @@ class WelcomeDialog(QDialog):
         bottom.addWidget(b_quit)
         outer.addLayout(bottom)
 
+    def _set_restore_running(self, running: bool) -> None:
+        """恢复期间挡住关闭与其它入口，进度窗口被隐藏也不会启动第二项任务。"""
+        self._restore_running = running
+        if running:
+            controls: list[QWidget] = list(self.findChildren(QPushButton))
+            if self.lst_recent is not None:
+                controls.append(self.lst_recent)
+            self._restore_controls = [(widget, widget.isEnabled()) for widget in controls]
+            for widget, _enabled in self._restore_controls:
+                widget.setEnabled(False)
+            self._restore_button.setText("📥    正在恢复备份，请稍候…")
+        else:
+            for widget, enabled in self._restore_controls:
+                widget.setEnabled(enabled)
+            self._restore_controls = []
+            self._restore_button.setText("📥    从备份 zip 恢复库...")
+
+    def done(self, result: int) -> None:
+        if not self._restore_running:
+            super().done(result)
+
+    def reject(self) -> None:
+        if not self._restore_running:
+            super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._restore_running:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
     # ---- 关于 -------------------------------------------------------------
     def _on_about(self) -> None:
         from .about_dialog import AboutDialog
@@ -262,8 +300,8 @@ class WelcomeDialog(QDialog):
             warn(
                 self, "目录无效",
                 f"目录\n  {path}\n不再是有效的库（标记 / cabinet.db 缺失）。\n\n"
-                "可能已被移动 / 删除 / 损坏；请改用「打开其它已有库目录」"
-                "或「新建库」。",
+                "如果库位于外置磁盘或网络位置，请重新连接后重试此条目。\n"
+                "如果库已移动，请用「打开其它已有库目录」选择新的库目录。",
             )
             return
         self.opened_path = path
@@ -361,12 +399,10 @@ class WelcomeDialog(QDialog):
                 self._stale_active is not None
                 and h.path.resolve() == self._stale_active.resolve()
             )
-            tag = "  ⚠ 不可用" if stale else ""
+            tag = "  ⚠ 上次不可用" if stale else ""
             it = QListWidgetItem(f"{h.display_name}  —  {h.path}{tag}")
             it.setData(Qt.UserRole, str(h.path))
             it.setToolTip(str(h.path))
-            if stale:
-                it.setFlags(it.flags() & ~Qt.ItemIsEnabled)
             self.lst_recent.addItem(it)
 
     # ---- 选项 3：打开其它已有库目录（浏览） --------------------------------
@@ -396,8 +432,10 @@ class WelcomeDialog(QDialog):
         不走"切换库重启"，而是直接走 ``RESULT_OPEN_EXISTING`` 让 main 把它当作
         本次启动要打开的库。
         """
-        from PySide6.QtWidgets import QProgressDialog
         from ..library_check import restore_library
+
+        if self._restore_running:
+            return
 
         # Step 1：选 zip
         zip_path, _ = QFileDialog.getOpenFileName(
@@ -421,35 +459,51 @@ class WelcomeDialog(QDialog):
                 )
                 return
         except OSError as e:
-            warn(self, "目录不可访问", str(e))
-            return
-
-        # Step 3：解压 + 进度对话框（zipfile 没有细粒度进度，做一个忙状态指示）
-        prog = QProgressDialog("正在解压备份...", None, 0, 0, self)
-        prog.setWindowTitle("从备份恢复库")
-        prog.setWindowModality(Qt.WindowModal)
-        prog.setMinimumDuration(0)
-        prog.show()
-        try:
-            root = restore_library(Path(zip_path), tp)
-        except Exception as e:  # noqa: BLE001
-            prog.close()
-            error(self, "恢复失败", str(e))
-            return
-        prog.close()
-
-        # 解出来若不是有效库（zip 损坏 / 不是本应用产物）→ 拦下来不让进主界面
-        if not is_library_dir(root):
+            logger.warning("恢复目标目录不可访问：%s", tp, exc_info=True)
             warn(
-                self, "恢复结果无效",
-                f"解压完成的目录\n  {root}\n不是有效的 LLM Cabinet 库"
-                "（缺少 .llm-cabinet 标记 / cabinet.db）。\n请检查备份文件来源。",
+                self, "目录不可访问", f"无法检查目标目录：{tp}\n请检查权限后重新选择。",
+                detailed=f"备份：{zip_path}\n目标：{tp}\n失败阶段：检查目标目录\n{type(e).__name__}: {e}",
             )
             return
 
-        info(
-            self, "恢复完成",
-            f"已从备份恢复到：\n{root}\n\n点击 OK 立即打开该库。",
-        )
-        self.opened_path = root
-        self.done(RESULT_OPEN_EXISTING)
+        # 与主窗口恢复入口复用后台文件任务；解压未完成前不可退出或重复恢复。
+        def _do(progress_cb, _is_cancelled):
+            return restore_library(Path(zip_path), tp, progress=progress_cb)
+
+        def _on_error(message: str) -> None:
+            self._set_restore_running(False)
+            logger.error("欢迎页恢复备份失败：%s -> %s：%s", zip_path, tp, message)
+            error(
+                self, "恢复失败",
+                "备份恢复未完成，请检查备份文件及目标目录权限后重试。\n"
+                "目标目录可能保留部分恢复文件；请检查后选择空目录重试。",
+                detailed=f"备份：{zip_path}\n目标：{tp}\n失败阶段：恢复备份\n{message}",
+            )
+
+        def _on_done(root: Path) -> None:
+            self._set_restore_running(False)
+            # 无效备份不允许进入主界面，保留欢迎页供重新选择。
+            if not is_library_dir(root):
+                warn(
+                    self, "恢复结果无效",
+                    f"恢复目录\n  {root}\n不是有效的 LLM Cabinet 库"
+                    "（缺少 .llm-cabinet 标记 / cabinet.db）。\n"
+                    "请检查备份文件来源，选择空目录重新恢复。",
+                )
+                return
+
+            info(
+                self, "恢复完成",
+                f"已从备份恢复到：\n{root}\n\n点击「好的」立即打开该库。",
+            )
+            self.opened_path = root
+            self.done(RESULT_OPEN_EXISTING)
+
+        self._set_restore_running(True)
+        try:
+            run_with_progress(
+                self, "从备份恢复库", "正在解压备份...", _do,
+                on_done=_on_done, on_error=_on_error, cancellable=False,
+            )
+        except Exception as exc:
+            _on_error(f"{type(exc).__name__}: {exc}")

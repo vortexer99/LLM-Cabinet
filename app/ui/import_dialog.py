@@ -34,20 +34,22 @@ class ImportDialog(QDialog):
         self._plans = plans
         self._recycle_source = recycle_source
         self._default_storage_mode = default_storage_mode
-        self._zip_count = sum(plan.is_zip for plan in plans)
-        self._only_zip = bool(plans) and self._zip_count == len(plans)
+        readable = [plan for plan in plans if not plan.scan_error]
+        self._zip_count = sum(plan.is_zip for plan in readable)
+        self._only_zip = bool(readable) and self._zip_count == len(readable)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 12)
         lay.setSpacing(10)
 
         # ---- 顶部说明 ----
-        n_recognized = sum(
-            1 for p in plans if p.has_project_json and not p.parse_error
-        )
+        n_recognized = sum(1 for p in plans if p.has_project_json and not p.parse_error and not p.scan_error)
+        self._has_project_metadata = n_recognized > 0
+        self._has_unmatched_fields = any(p.unmatched_fields and not p.scan_error for p in plans)
+        n_failed = sum(bool(p.scan_error) for p in plans)
         head = QLabel(
-            f"共 {len(plans)} 个文件夹或 ZIP 包将被导入为新项目；"
-            f"其中 {n_recognized} 个识别到 project.json。"
+            f"将导入 {len(plans) - n_failed} 个项目，其中 {n_recognized} 个含项目配置。"
+            + (f"另有 {n_failed} 项无法读取，将跳过。" if n_failed else "")
         )
         head.setWordWrap(True)
         lay.addWidget(head)
@@ -79,12 +81,14 @@ class ImportDialog(QDialog):
     # ------------------------------------------------------------------ helpers
     def _populate_tree(self) -> None:
         for plan in self._plans:
-            source = getattr(plan, "_zip_path", plan.folder)
+            source = plan.source_path
             status = plan.status_text
-            if plan.is_zip:
+            if plan.is_zip and not plan.scan_error:
                 status = "📦 ZIP：复制到仓储 · " + status
             parent = QTreeWidgetItem([source.name, status])
             parent.setToolTip(0, str(source))
+            if plan.scan_error:
+                parent.setToolTip(1, plan.scan_error)
             self.tree.addTopLevelItem(parent)
 
             if plan.has_project_json and plan.project_json:
@@ -175,25 +179,34 @@ class ImportDialog(QDialog):
             v.addWidget(recycle_hint)
 
         # 标题来源
+        self._title_options = QWidget()
+        title_layout = QVBoxLayout(self._title_options)
+        title_layout.setContentsMargins(0, 0, 0, 0)
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("项目标题：    "))
         self._rb_title_pj = QRadioButton("沿用 project.json")
         self._rb_title_folder = QRadioButton("文件夹名／ZIP 包名")
-        self._rb_title_pj.setChecked(True)
+        self._rb_title_pj.setChecked(self._has_project_metadata)
+        self._rb_title_folder.setChecked(not self._has_project_metadata)
         bg2 = QButtonGroup(self)
         bg2.addButton(self._rb_title_pj)
         bg2.addButton(self._rb_title_folder)
         row2.addWidget(self._rb_title_pj)
         row2.addWidget(self._rb_title_folder)
         row2.addStretch(1)
-        v.addLayout(row2)
+        title_layout.addLayout(row2)
         title_hint = QLabel(
             "  「沿用 project.json」时若无标题，自动使用文件夹名或 ZIP 包名。"
         )
         title_hint.setStyleSheet("color: gray; font-size: 11px;")
-        v.addWidget(title_hint)
+        title_layout.addWidget(title_hint)
+        self._title_options.setVisible(self._has_project_metadata)
+        v.addWidget(self._title_options)
 
         # 未匹配字段策略
+        self._field_options = QWidget()
+        field_layout = QVBoxLayout(self._field_options)
+        field_layout.setContentsMargins(0, 0, 0, 0)
         row3 = QHBoxLayout()
         row3.addWidget(QLabel("未匹配字段："))
         self._rb_field_create = QRadioButton("自动创建")
@@ -208,17 +221,19 @@ class ImportDialog(QDialog):
         row3.addWidget(self._rb_field_append)
         row3.addWidget(self._rb_field_ignore)
         row3.addStretch(1)
-        v.addLayout(row3)
+        field_layout.addLayout(row3)
         self._cb_apply_all = QCheckBox("应用到本次所有项目")
         self._cb_apply_all.setChecked(True)
-        v.addWidget(self._cb_apply_all)
+        field_layout.addWidget(self._cb_apply_all)
         field_hint = QLabel(
             "  ⚠「自动创建」会把未知字段写入当前库的字段表，影响整个库。\n"
             "  取消勾选「应用到本次所有项目」时，遇到未匹配字段会逐项目询问。"
         )
         field_hint.setStyleSheet("color: gray; font-size: 11px;")
         field_hint.setWordWrap(True)
-        v.addWidget(field_hint)
+        field_layout.addWidget(field_hint)
+        self._field_options.setVisible(self._has_unmatched_fields)
+        v.addWidget(self._field_options)
 
         return gb
 

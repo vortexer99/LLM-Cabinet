@@ -45,7 +45,8 @@ class _ImageCanvas(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(200, 160)
+        # 堆叠页面会共用最大最小高度；画布允许缩小，快捷栏仍保留布局所需空间。
+        self.setMinimumSize(200, 64)
         self._pix: QPixmap | None = None
         self._zoom = 1.0            # 自由模式缩放
         self._offset = QPointF(0, 0)  # 自由模式平移（屏幕像素）

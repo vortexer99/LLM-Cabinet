@@ -91,10 +91,13 @@ class StorageRecycleTests(unittest.TestCase):
         (self.source / "empty").mkdir()
         metadata = self.source / "README.md"
         metadata.write_text("metadata")
+        (self.source / "project.json").write_text(
+            '{"schema":"llm-cabinet/project-export@3","project":{"title":"测试包"}}', encoding="utf-8",
+        )
         hidden = self.source / ".hidden"
         hidden.write_text("not imported")
         result = import_folder_as_project(
-            self.repo, self.library, ImportPlan(self.source), self.options,
+            self.repo, self.library, scan_folders([self.source], self.repo)[0], self.options,
         )
         self.assertEqual(result.n_files, 1)
         self.assertEqual(result.warnings, [])
@@ -103,6 +106,20 @@ class StorageRecycleTests(unittest.TestCase):
         self.assertTrue((self.source / "empty").is_dir())
         self.assertTrue(metadata.exists())
         self.assertTrue(hidden.exists())
+
+    def test_interrupted_copy_removes_only_its_reserved_name(self) -> None:
+        source = self.make_source("nested/document.txt")
+        original = self.library.import_copy(self.project.id, source)
+        def interrupted(_src, dest):
+            dest.write_bytes(b"partial")
+            raise OSError("模拟磁盘中断")
+        with patch("app.library.shutil.copy2", side_effect=interrupted), self.assertRaisesRegex(
+            OSError, "document_1.txt"
+        ):
+            self.library.import_copy(self.project.id, source)
+        dest = self.library.resolve(original, True)
+        self.assertEqual(list(dest.parent.iterdir()), [dest])
+        self.assertEqual(source.read_bytes(), dest.read_bytes())
 
     def test_shared_link_preserves_source(self) -> None:
         self.enable()

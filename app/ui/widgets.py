@@ -272,3 +272,13 @@ class NoElideDelegate(QStyledItemDelegate):
             painter.setPen(opt.palette.text().color())
         painter.drawText(text_rect, int(opt.displayAlignment), text)
         painter.restore()
+
+
+class FileLabelDelegate(NoElideDelegate):
+    """保留文件表绘制方式，仅为文件节点的说明列创建编辑器。"""
+
+    def createEditor(self, parent, option, index):  # noqa: N802
+        fid = index.siblingAtColumn(0).data(Qt.UserRole)
+        if index.column() != 1 or fid is None or fid <= 0:
+            return None
+        return super().createEditor(parent, option, index)

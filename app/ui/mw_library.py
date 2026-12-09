@@ -232,10 +232,12 @@ class LibraryMenuMixin:
 
         # task #28 T3：导入项目包
         m_tools.addSeparator()
-        act_import_pkg = QAction("📥 导入项目包...", self)
-        act_import_pkg.setShortcut(QKeySequence("Ctrl+I"))
-        act_import_pkg.triggered.connect(lambda _c=False: self._tools_import_package())
-        m_tools.addAction(act_import_pkg)
+        import_menu = m_tools.addMenu("📥 导入项目包")
+        import_zip = import_menu.addAction("选择 ZIP 项目包…")
+        import_zip.setShortcut(QKeySequence("Ctrl+Shift+I"))
+        import_zip.triggered.connect(lambda: self._tools_import_package())
+        import_folder = import_menu.addAction("选择项目包目录…")
+        import_folder.triggered.connect(lambda: self._tools_import_package(folder=True))
 
 
     def _lib_rebuild_recent_menu(self) -> None:
@@ -339,12 +341,11 @@ class LibraryMenuMixin:
                 self, "无法打开",
                 f"目录\n  {path}\n不是有效的 LLM Cabinet 库"
                 "（缺少 .llm-cabinet 标记 / cabinet.db）。\n\n"
-                "如果想在此创建新库，请改用「库 → 新建库...」走完整向导。",
+                "如果库位于外置磁盘或网络位置，请先重新连接，再重试此条目。\n"
+                "如果库已移动，请用「库 → 切换库...」选择新的库目录。",
             )
             return
 
-        self.cabinet_config.touch(path)
-        self.cabinet_config.save()
         self._confirm_and_restart_to(path)
 
 
@@ -358,6 +359,9 @@ class LibraryMenuMixin:
             yes="切换",
         ):
             return
+        # 用户确认切换后才更新活动库；取消不应改变下次启动打开的库。
+        self.cabinet_config.touch(path)
+        self.cabinet_config.save()
         # 写入"待切换"标记，main() 在 app.exec() 返回后会 execv 重启
         self._pending_switch_to = path
         self.close()
@@ -1101,7 +1105,13 @@ class LibraryMenuMixin:
 
         # 校验目标空
         tp = _Path(target_dir)
-        if any(tp.iterdir()):
+        try:
+            occupied = any(tp.iterdir())
+        except OSError as exc:
+            warn(self, "无法检查恢复目录", f"{tp}\n请检查连接和目录权限后重试。",
+                 detailed=f"备份：{zip_path}\n目标：{tp}\n失败阶段：检查目标目录\n{type(exc).__name__}: {exc}")
+            return
+        if occupied:
             warn(
                 self, "目录不为空",
                 f"目标目录非空：{target_dir}\n请选一个空目录或新建目录。",
@@ -1130,26 +1140,19 @@ class LibraryMenuMixin:
         run_with_progress(
             self, "恢复库", "正在解压...", _do,
             on_done=_on_done,
-            on_error=lambda msg: error(self, "恢复失败", msg),
+            on_error=lambda msg: error(self, "恢复失败", "恢复未完成，可展开详情查看原因。",
+                                       detailed=f"备份：{zip_path}\n目标：{tp}\n失败阶段：恢复备份\n{msg}"),
             cancellable=False,
         )
 
 
-    def _tools_import_package(self) -> None:
-        """导入项目包（ZIP 或目录）（task #28 T3）。"""
-        from PySide6.QtWidgets import QFileDialog, QDialog
-        from pathlib import Path as _Path
-
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择项目包 ZIP", "",
-            "项目包 (*.zip);;所有文件 (*)",
-        )
-        if not path:
-            path = QFileDialog.getExistingDirectory(
-                self, "选择项目包目录",
+    def _tools_import_package(self, *, folder: bool = False) -> None:
+        """直接选择指定形式的项目包，取消即返回库。"""
+        if folder:
+            path = QFileDialog.getExistingDirectory(self, "选择项目包目录")
+        else:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择 ZIP 项目包", "", "ZIP 项目包 (*.zip)",
             )
-        if not path:
-            return
-
-        # 复用批量导入流程
-        self._run_batch_folder_import([path])
+        if path:
+            self._run_batch_folder_import([path])

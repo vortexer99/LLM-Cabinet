@@ -34,8 +34,8 @@ class _Panel(FilesPanelMixin):
         self.tbl_files = QTreeWidget()
         self.tbl_files.setHeaderLabels([column.label for column in COLUMNS])
 
-    def _file_size_str(self, file: FileItem) -> str:
-        return f"{file.ord} KB"
+    def _file_size_bytes(self, file: FileItem) -> int:
+        return file.ord * 1024
 
     def _resolve(self, file: FileItem) -> Path:
         """为拖放角色提供合成路径，排序测试无需读取文件。"""
@@ -153,7 +153,7 @@ def test_flat(repo: Repository, pid: int, files: list[FileItem], t: T) -> None:
     t.assert_eq("平铺名称降序忽略图标和缺失标记", _file_names(panel.tbl_files),
                 list(reversed(expected)))
 
-    # 同样的显示值交给原生 Qt 对照，验证所有非名称列沿用原来的排序行为。
+    # 大小和添加时间另有原始值排序回归；其余列的显示值交给原生 Qt 对照。
     baseline = QTreeWidget()
     baseline.setColumnCount(len(COLUMNS))
     for item in _children(panel.tbl_files):
@@ -162,6 +162,8 @@ def test_flat(repo: Repository, pid: int, files: list[FileItem], t: T) -> None:
         baseline.addTopLevelItem(reference)
     baseline.setSortingEnabled(True)
     for col in range(1, len(COLUMNS)):
+        if COLUMNS[col].key in ("size", "added_at"):
+            continue
         for order in (Qt.AscendingOrder, Qt.DescendingOrder):
             panel.tbl_files.sortByColumn(col, order)
             baseline.sortByColumn(col, order)

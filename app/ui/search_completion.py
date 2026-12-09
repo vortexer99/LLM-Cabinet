@@ -1,6 +1,6 @@
 """搜索框即时补全（task #38 T2）。
 
-自绘轻量下拉（``Qt.Popup`` 的 QListWidget），挂在搜索框下方；候选分三区：
+主窗口内的 QListWidget 浮在搜索框下方；候选分三区：
 - 字段语法（``tag:`` / 字段 key 或显示名 + ``:``）
 - 标签值（处于 ``tag:`` 语境时，列库中真实标签；rating 类型字段列 1~5）
 - 收藏 / 最近搜索（与当前输入前缀匹配时）
@@ -25,17 +25,18 @@ class SearchCompletionPopup(QListWidget):
     #: (insert_text, mode)；mode 见 _MODE_ROLE 说明
     item_chosen = Signal(str, str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget) -> None:
         # 主题样式可能在 QWidget 构造过程中调用 eventFilter，先准备它读取的状态。
         self._shown = False
         self._anchor: QWidget | None = None
         super().__init__(parent)
-        self.setWindowFlags(Qt.Popup)
+        # 作为普通子控件展示，避免独立弹窗接管键盘和输入法焦点。
         self.setFocusPolicy(Qt.NoFocus)
+        self.hide()
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         self.setMouseTracking(True)
         self.itemClicked.connect(self._on_clicked)
-        # Qt.Popup 的原生自动关闭在不同平台上有差异，显式监听窗口内点击和焦点。
+        # 点击浮层外、转移焦点或切换应用时关闭。
         QApplication.instance().installEventFilter(self)
 
     # ---------------------------------------------------------- 内容
@@ -75,11 +76,12 @@ class SearchCompletionPopup(QListWidget):
         row_h = max(20, self.sizeHintForRow(0))
         visible_rows = min(self.count(), 10)
         w = max(anchor.width(), 260)
-        pos = anchor.mapToGlobal(anchor.rect().bottomLeft())
+        pos = anchor.mapTo(self.parentWidget(), anchor.rect().bottomLeft())
         self.setGeometry(pos.x(), pos.y(), w, row_h * visible_rows + 6)
         self.setCurrentItem(first)
         self._shown = True
         if not self.isVisible():
+            self.raise_()
             self.show()
 
     def hide(self) -> None:
@@ -201,9 +203,21 @@ class SearchBoxKeyFilter(QObject):
         super().__init__(parent)
         self._popup = popup
         self._le = line_edit
+        self._composing = False
+
+    def is_composing(self) -> bool:
+        """是否正在进行输入法预编辑。"""
+        return self._composing
 
     def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if ev.type() == QEvent.InputMethod:
+            self._composing = bool(ev.preeditString())
+        elif ev.type() == QEvent.FocusOut:
+            self._composing = False
         if ev.type() == QEvent.KeyPress:
+            # 输入法预编辑时，回车、方向键和 Esc 由输入法处理。
+            if self._composing:
+                return False
             if self._popup.has_candidates() and self._popup.handle_key(ev.key()):
                 return True
             if ev.key() == Qt.Key_Escape and self._le.text():

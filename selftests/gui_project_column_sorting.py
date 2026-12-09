@@ -87,6 +87,8 @@ def run(root: Path, t: T) -> None:
         selection = win.proj_view.selectionModel()
         selection.setCurrentIndex(model.index_of_id(a), QItemSelectionModel.ClearAndSelect)
         selection.select(model.index_of_id(c), QItemSelectionModel.Select)
+        t.assert_eq("排序前多选不保留单项目操作目标", win._current_project_id, None)
+        t.assert_true("排序前多选正确显示批量面板", win._batch_panel.isVisible())
         selected_ids = {a, c}
         persistent = QPersistentModelIndex(model.index_of_id(c))
         file_node = win.tbl_files.topLevelItem(0)
@@ -144,6 +146,8 @@ def run(root: Path, t: T) -> None:
 
         click(f"user:{number_id}")
         click(f"user:{number_id}")
+        # 多选正确显示批量面板；验证单项目预览保留前，先明确恢复单选。
+        selection.setCurrentIndex(model.index_of_id(a), QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
         with patch.object(win, "_show_project", wraps=win._show_project) as preview:
             win._on_tag_filter_changed("tag", "选中集")
             t.assert_eq("筛选刷新保留排序key", model.sort_key, f"user:{number_id}")

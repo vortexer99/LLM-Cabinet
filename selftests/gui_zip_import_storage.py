@@ -96,6 +96,124 @@ class ZipImportStorageTests(unittest.TestCase):
         self.assertFalse(plan.folder.exists())
         self.assert_zip_import(result.project_id)
 
+    def test_unreadable_packages_are_reported_without_creating_projects(self) -> None:
+        bad = self.root / "损坏.zip"
+        bad.write_bytes(b"invalid")
+        window = QMainWindow()
+        window.repo = self.repo
+        missing = self.root / "已移走的项目包.zip"
+        def run_inline(_parent, _title, _message, work, **callbacks):
+            callbacks["on_done"](work(lambda *args: None, lambda: False))
+        with patch("tempfile.tempdir", str(self.root)), patch("app.ui.mw_dnd.warn") as warning, patch(
+            "app.ui.mw_dnd.run_with_progress", side_effect=run_inline,
+        ):
+            DnDMixin._run_batch_folder_import(window, [bad, missing])
+            detail = warning.call_args.kwargs["detailed"]
+            for expected in (str(bad), str(missing), "打开 ZIP", "BadZipFile", "FileNotFoundError"):
+                self.assertIn(expected, detail)
+            plan, = self.scan([bad])
+            with self.assertRaisesRegex(ValueError, "BadZipFile"):
+                import_folder_as_project(self.repo, self.library, plan, ImportOptions())
+        self.assertEqual(self.repo.count_projects_total(), 0)
+        self.assertEqual(list(self.root.glob("llm_cabinet_import_*")), [])
+        self.assertEqual(bad.read_bytes(), b"invalid")
+
+    def test_partial_unpack_is_cleaned_and_other_plans_survive(self) -> None:
+        def partial(_archive, dest: Path, **_callbacks) -> None:
+            (dest / "partial.txt").touch()
+            raise OSError("测试解包中断")
+
+        with patch("tempfile.tempdir", str(self.root)), patch("app.importer._safe_extract_zip", partial):
+            failed, good = self.scan([self.zip_path, self.folder])
+        self.assertIn("无法导入", failed.status_text)
+        self.assertIn("已清理", failed.scan_error)
+        self.assertIn("OSError", failed.scan_error)
+        self.assertEqual(list(self.root.glob("llm_cabinet_import_*")), [])
+        result = import_folder_as_project(self.repo, self.library, good, ImportOptions())
+        self.assertEqual(result.n_files, 1)
+
+    def test_ordinary_folder_keeps_root_and_files_subfolder(self) -> None:
+        (self.folder / "files").mkdir()
+        (self.folder / "files" / "资料.txt").touch()
+        (self.folder / "README.md").write_text("项目正文", encoding="utf-8")
+        (self.folder / "files.json").write_text('{"files":["普通数据"]}', encoding="utf-8")
+        plan, = self.scan([self.folder])
+        result = import_folder_as_project(self.repo, self.library, plan, ImportOptions())
+        self.assertEqual(result.warnings, [])
+        self.assertEqual({(Path(f.path).name, f.subfolder) for f in self.repo.list_files(result.project_id)},
+                         {("README.md", ""), ("ordinary.txt", ""), ("files.json", ""), ("资料.txt", "files")})
+
+    def test_missing_declared_file_is_reported(self) -> None:
+        plan, = self.scan([self.zip_path])
+        (plan.folder / "files" / "archive.txt").unlink()
+        result = import_folder_as_project(self.repo, self.library, plan, ImportOptions())
+        self.assertEqual(result.n_files, 0)
+        details = "\n".join(result.warnings)
+        for expected in (str(self.zip_path), "files/archive.txt", "读取导入清单", "FileNotFoundError"):
+            self.assertIn(expected, details)
+
+    def test_invalid_cover_id_preserves_readable_file(self) -> None:
+        plan, = self.scan([self.zip_path])
+        manifest = plan.folder / "files.json"
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["files"][0]["id"] = "旧编号"
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        result = import_folder_as_project(self.repo, self.library, plan, ImportOptions())
+        self.assertEqual(result.n_files, 1)
+        self.assertIn("旧编号", "\n".join(result.warnings))
+        self.assertIsNone(self.repo.get_project(result.project_id).cover_file_id)
+
+    def test_zip_round_trip_preserves_real_names_in_both_structures(self) -> None:
+        from app.exporter import ExportOptions, export_project
+        from app.models import FileItem, Project
+
+        project = Project(title="原名回环")
+        project.id = self.repo.save_project(project)
+        source = self.folder / "12__正文_3.md"
+        source.write_text("测试", encoding="utf-8")
+        self.repo.add_file(FileItem(project_id=project.id, path=str(source), subfolder="文章"))
+        for preserve in (True, False):
+            package = export_project(self.repo, self.library, project, ExportOptions(
+                self.root, export_format="zip", preserve_structure=preserve))
+            plan, = self.scan([package.project_dir])
+            result = import_folder_as_project(self.repo, self.library, plan, ImportOptions())
+            item, = self.repo.list_files(result.project_id)
+            self.assertEqual((Path(item.path).name, item.subfolder), (source.name, "文章"))
+            self.assertEqual(self.library.resolve(item.path, True).read_text(encoding="utf-8"), "测试")
+
+    def test_menu_shortcuts_and_cancel(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QAction
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QFileDialog
+        from app.cabinet import CabinetConfig
+        from app.ui.main_window import MainWindow
+        from selftests.gui_main_window_regressions import _close_window
+
+        win = MainWindow(self.repo, self.library, db_path=self.root / "test.db",
+                         library_root=self.root, cabinet_config=CabinetConfig(self.root, []))
+        try:
+            win.show()
+            win.activateWindow()
+            win.proj_view.setFocus()
+            self.app.processEvents()
+            with patch.object(QFileDialog, "getOpenFileNames", return_value=([], "")) as files, patch.object(
+                QFileDialog, "getOpenFileName", return_value=("", "")
+            ) as archive, patch.object(QFileDialog, "getExistingDirectory", return_value=str(self.folder)) as folder, patch.object(
+                win, "_run_batch_folder_import"
+            ) as start:
+                QTest.keyClick(win.proj_view, Qt.Key_I, Qt.ControlModifier)
+                files.assert_called_once()
+                archive.assert_not_called()
+                QTest.keyClick(win.proj_view, Qt.Key_I, Qt.ControlModifier | Qt.ShiftModifier)
+                archive.assert_called_once()
+                folder.assert_not_called()
+                start.assert_not_called()
+                next(a for a in win.findChildren(QAction) if a.text() == "选择项目包目录…").trigger()
+                start.assert_called_once_with([str(self.folder)])
+        finally:
+            _close_window(win)
+
     def test_staged_mixed_batch_keeps_each_mode(self) -> None:
         for mode in ("link", "copy"):
             with self.subTest(mode=mode):

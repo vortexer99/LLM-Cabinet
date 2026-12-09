@@ -113,13 +113,15 @@ class MainWindow(
 ):
     MAIN_SPLITTER_SETTING_KEY = "main_splitter_sizes"
 
-    MAIN_SPLITTER_DEFAULT_SIZES = [200, 800, 400]
+    MAIN_SPLITTER_DEFAULT_SIZES = [200, 650, 550]
 
     MAIN_SPLITTER_MIN_SIZE = 80
 
     RIGHT_SPLITTER_SETTING_KEY = "right_splitter_sizes"
 
     RIGHT_SPLITTER_DEFAULT_SIZES = [320, 480]
+
+    FILE_BROWSER_PREVIOUS_LAYOUT = "file_browser_previous_layout"
 
     WINDOW_GEOMETRY_SETTING_KEY = "main_window_geometry"
 
@@ -221,6 +223,14 @@ class MainWindow(
 
 
     def closeEvent(self, ev) -> None:  # noqa: N802
+        if getattr(self, "_folder_scan_running", False):
+            worker = getattr(self, "_folder_scan_worker", None)
+            if worker is not None:
+                worker.request_cancel()
+            self.statusBar().showMessage("正在取消导入扫描并清理临时文件，完成后可关闭窗口", 6000)
+            ev.ignore()
+            return
+        self._finish_search_history_edit()
         self._preview_focus.restore()
         self.preview.shutdown()
         try:
@@ -266,6 +276,12 @@ class MainWindow(
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
+        self.file_browser_action = QAction(self)
+        self.file_browser_action.setCheckable(True)
+        self._previous_file_layout = self._load_previous_file_layout()
+        self._update_file_browser_action()
+        self.file_browser_action.triggered.connect(self._toggle_file_browser_layout)
+        tb.addAction(self.file_browser_action)
         tb.addAction(make_action("⚙", "设置", self.action_open_settings, "Ctrl+,"))
 
 
@@ -311,7 +327,8 @@ class MainWindow(
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(200)
         self._search_timer.timeout.connect(self._refresh_filtered_projects)
-        self.search_box.textChanged.connect(lambda _text: self._search_timer.start())
+        self.search_box.textChanged.connect(self._on_search_text_changed)
+        self.search_box.editingFinished.connect(self._on_search_editing_finished)
         # task #38 T2：即时补全下拉（字段语法 / 标签值 / 历史收藏）
         self._completion = SearchCompletionPopup(self)
         self._completion.item_chosen.connect(self._apply_completion)
@@ -453,8 +470,7 @@ class MainWindow(
 
         # 让两个视图共享 selection model（同一行选中状态同步）
         self.proj_table.setSelectionModel(self.proj_view.selectionModel())
-        self.proj_view.selectionModel().currentChanged.connect(self._on_project_selected)
-        self.proj_view.selectionModel().selectionChanged.connect(self._update_favorite_button)
+        self.proj_view.selectionModel().selectionChanged.connect(self._on_project_selection_changed)
 
         # DnD helper（网格视图）
         self._proj_dnd = ProjectViewDnD(self.proj_view, ProjectModel.RoleId)
@@ -529,7 +545,7 @@ class MainWindow(
         splitter.addWidget(left)
         splitter.addWidget(center)
         splitter.addWidget(right)
-        # 默认宽度比 = 1 : 4 : 2。窗口大小变化时只让中间项目区伸缩；
+        # 窗口大小变化时只让中间项目区伸缩；
         # 右侧详情/预览栏保持用户当前拖拽出的宽度，不随选中项目内容变化。
         splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 0)
@@ -608,6 +624,52 @@ class MainWindow(
     def _main_splitter_sizes(self) -> list[int]:
         splitter = getattr(self, "_main_splitter", None)
         return splitter.sizes() if splitter is not None else []
+
+    def _load_previous_file_layout(self) -> tuple[list[int], list[int]] | None:
+        """读取放大文件区之前的分栏，方便跨会话还原。"""
+        raw = self.repo.get_setting(self.FILE_BROWSER_PREVIOUS_LAYOUT, "")
+        if not raw:
+            return None
+        try:
+            main, right = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if self._valid_main_splitter_sizes(main) and self._valid_right_splitter_sizes(right):
+            return main, right
+        return None
+
+    def _toggle_file_browser_layout(self, expanded: bool) -> None:
+        if expanded:
+            main = self._main_splitter.sizes()
+            right = self._right_v_split.sizes()
+            self._previous_file_layout = (main, right)
+            # 保留标签栏，并给项目区至少一个卡片和搜索栏的可用宽度。
+            remaining = main[1] + main[2]
+            project_width = min(main[1], max(280, remaining // 3))
+            self._main_splitter.setSizes([main[0], project_width, remaining - project_width])
+            preview_height = min(right[0], sum(right) // 3)
+            self._right_v_split.setSizes([preview_height, sum(right) - preview_height])
+        elif self._previous_file_layout is not None:
+            main, right = self._previous_file_layout
+            self._main_splitter.setSizes(main)
+            self._right_v_split.setSizes(right)
+            self._previous_file_layout = None
+        self._update_file_browser_action()
+        self.repo.set_setting(
+            self.FILE_BROWSER_PREVIOUS_LAYOUT,
+            json.dumps(self._previous_file_layout) if expanded else "",
+        )
+        self._on_main_splitter_moved(0, 0)
+        self._on_right_splitter_moved(0, 0)
+
+    def _update_file_browser_action(self) -> None:
+        expanded = self._previous_file_layout is not None
+        self.file_browser_action.setChecked(expanded)
+        self.file_browser_action.setText("还原布局" if expanded else "放大文件区")
+        self.file_browser_action.setToolTip(
+            "恢复放大文件区之前的左右栏宽和预览高度" if expanded
+            else "调整分栏，让文件列表更宽、更高，同时保留项目列表和预览"
+        )
 
 
     def _valid_main_splitter_sizes(self, sizes: object) -> list[int] | None:

@@ -142,6 +142,7 @@ class SearchMixin:
 
     def _set_filter_query(self, node: SearchNode | None) -> None:
         """侧栏生成完整表达式，只刷新一次，不弹补全或留下防抖搜索。"""
+        self._finish_search_history_edit(flush=False)
         self._search_timer.stop()
         self._setting_filter_query = True
         try:
@@ -152,6 +153,7 @@ class SearchMixin:
             self._search_timer.stop()
         self._completion.hide()
         self._refresh_filtered_projects()
+        self._finish_search_history_edit(flush=False)
 
     def _replace_sidebar_query(self, group: str, node: SearchNode | None) -> None:
         parsed = parse_search(self.search_box.text().strip())
@@ -337,8 +339,7 @@ class SearchMixin:
     def _apply_completion(self, ins: str, mode: str) -> None:
         """应用补全：token 替换（字段/标签）或整句替换（历史/收藏）。"""
         if mode == "all":
-            self.search_box.setText(ins)
-            self._search_timer.start()
+            self._apply_search_query(ins)
             return
         text = self.search_box.text()
         cursor = self.search_box.cursorPosition()
@@ -357,26 +358,59 @@ class SearchMixin:
 
     def _apply_search_query(self, query: str) -> None:
         """从历史/收藏菜单选择表达式后填入并触发搜索。"""
-        self._completion.hide()  # 菜单选词不弹补全
+        self._finish_search_history_edit(flush=False)
+        self._search_timer.stop()
         query = (query or "").strip()
-        self.search_box.setText(query)
+        self._setting_filter_query = True
+        try:
+            self.search_box.setText(query)
+        finally:
+            self._setting_filter_query = False
+        self._completion.hide()  # 菜单选词不弹补全
+        self._refresh_filtered_projects()
+        self._finish_search_history_edit(flush=False)
+
+
+    def _on_search_text_changed(self, text: str) -> None:
+        """实时筛选继续防抖；清空输入是下一次编辑的明确边界。"""
+        if getattr(self, "_setting_filter_query", False):
+            return
+        if not text.strip():
+            self._finish_search_history_edit(flush=False)
         self._search_timer.start()
 
 
+    def _finish_search_history_edit(self, *, flush: bool = True) -> None:
+        """回车、失焦或明确选择条件时，提交本轮最后有效搜索。"""
+        if flush and self._search_timer.isActive():
+            self._search_timer.stop()
+            self._refresh_filtered_projects()
+        self._search_history_base = None
+
+
+    def _on_search_editing_finished(self) -> None:
+        """输入法用回车确认预编辑时，不把当前输入拆成两次搜索。"""
+        if not self._search_key_filter.is_composing():
+            self._finish_search_history_edit()
+
+
     def _record_search_history(self, query: str) -> None:
-        """保存成功执行的非空查询。语法错误路径不会调用到这里。"""
+        """一轮编辑只保留最新有效查询，同时保留编辑前的历史。"""
         query = (query or "").strip()
         if not query:
             return
         raw = self.repo.get_setting(HISTORY_SETTING_KEY, "[]")
-        items = load_history(raw)
-        if items and items[0] == query:
-            return
-        self.repo.set_setting(HISTORY_SETTING_KEY, add_history(raw, query))
+        base = getattr(self, "_search_history_base", None)
+        if base is None:
+            base = self._search_history_base = raw
+        updated = add_history(base, query)
+        if updated != raw:
+            self.repo.set_setting(HISTORY_SETTING_KEY, updated)
 
 
     def _show_search_menu(self) -> None:
         """显示收藏表达式与最近搜索（仅由 ⌄ 按钮触发，task #38 T1）。"""
+        self._finish_search_history_edit()
         menu = QMenu(self)
         saved = load_saved_searches(
             self.repo.get_setting(SAVED_SEARCHES_SETTING_KEY, "[]")
@@ -426,6 +460,7 @@ class SearchMixin:
 
 
     def _delete_search_history(self, query: str) -> None:
+        self._finish_search_history_edit()
         raw = self.repo.get_setting(HISTORY_SETTING_KEY, "[]")
         self.repo.set_setting(HISTORY_SETTING_KEY, remove_history(raw, query))
         self.statusBar().showMessage("已删除一条搜索历史", 3000)

@@ -68,6 +68,7 @@ from ..utils import (
     reveal_in_explorer,
 )
 from .cover_cache import get_cover
+from .delete_operations import deletion_error, remove_file_records, rollback_deletion
 from .dialogs import ask_yes_no_cancel, confirm, error, info, warn
 from .dnd import FilesTableDnD, ProjectViewDnD
 from .export_dialog import ExportDialog
@@ -277,9 +278,26 @@ class ProjectsMixin:
         self.statusBar().showMessage(f"随便看看：{project.title}", 3000)
 
     def _set_view_mode(self, mode: str) -> None:
+        """共享项目选区，按目标视图统一为网格首列或列表整行。"""
+        selection = self.proj_view.selectionModel()
+        ids = self._selected_project_ids()
+        current = selection.currentIndex()
+        current_id = current.data(ProjectModel.RoleId) if current.isValid() else None
+        blocked = selection.blockSignals(True)
+        try:
+            self.view_stack.setCurrentIndex(1 if mode == "list" else 0)
+            selection.clearSelection()
+            flags = QItemSelectionModel.Select
+            if mode == "list":
+                flags |= QItemSelectionModel.Rows
+            for pid in ids:
+                selection.select(self.proj_model.index_of_id(pid), flags)
+            target = current_id if current_id in ids else (ids[0] if ids else None)
+            selection.setCurrentIndex(self.proj_model.index_of_id(target), QItemSelectionModel.NoUpdate)
+        finally:
+            selection.blockSignals(blocked)
         self.btn_view_grid.setChecked(mode == "grid")
         self.btn_view_list.setChecked(mode == "list")
-        self.view_stack.setCurrentIndex(1 if mode == "list" else 0)
 
     def _on_project_table_double_clicked(self, index: QModelIndex) -> None:
         """网址列双击打开链接，其余单元格沿用项目编辑入口。"""
@@ -591,16 +609,26 @@ class ProjectsMixin:
             self._show_multi_selection(len(selected))
             return
 
-        if not cur.isValid():
+        if not selected:
             self._current_project_id = None
             self._show_project(None)
             return
-        pid = cur.data(ProjectModel.RoleId)
+        # Ctrl 取消选择不会清理 currentIndex；单选目标必须来自真实选区。
+        pid = selected[0]
         self._current_project_id = pid
         self._show_project(
             self.repo.get_project(pid),
             preserve_preview=getattr(self, "_displayed_project_key", None) == (self.repo, pid),
         )
+
+
+    def _on_project_selection_changed(self, *_args) -> None:
+        """选择变化同步详情；仅焦点或已选行列范围变化时保留预览。"""
+        selected = self._selected_project_ids()
+        if not (len(selected) == 1 and self._current_project_id == selected[0]
+                and getattr(self, "_displayed_project_key", None) == (self.repo, selected[0])):
+            self._on_project_selected(self.proj_view.selectionModel().currentIndex(), QModelIndex())
+        self._update_favorite_button()
 
 
     def _show_multi_selection(self, count: int) -> None:
@@ -762,6 +790,7 @@ class ProjectsMixin:
 
         # task #31b：加载视图模式（tree/flat）
         view_mode = self.repo.get_project_setting(p.id, "files_view_mode", "tree")
+        mode_changed = view_mode != getattr(self, "_files_view_mode", view_mode)
         self._files_view_mode = view_mode
         self._btn_view_mode.setText("📋" if view_mode == "flat" else "🌲")
 
@@ -776,12 +805,15 @@ class ProjectsMixin:
             for item in walk(self.tbl_files.invisibleRootItem()):
                 fid = item.data(0, Qt.UserRole)
                 if fid == -1:
-                    item.setExpanded(self._subfolder_from_tree_node(item) in expanded)
+                    if not mode_changed:
+                        item.setExpanded(self._subfolder_from_tree_node(item) in expanded)
                 else:
                     item.setSelected(fid in selected_ids)
                     if fid == current_id:
                         self.tbl_files.setCurrentItem(item, 0, QItemSelectionModel.NoUpdate)
             self.tbl_files.verticalScrollBar().setValue(scroll)
+            if mode_changed and self.tbl_files.currentItem() is not None:
+                self.tbl_files.scrollToItem(self.tbl_files.currentItem())
         self.tbl_files.blockSignals(False)
         if preserve_preview and current_id is not None and self._current_file_row_id() != current_id:
             # 刷新后文件已被移除时清理旧画面，不把选择抢到首文件。
@@ -909,9 +941,12 @@ class ProjectsMixin:
 
     def action_open_llm_tasks(self) -> None:
         from .llm_tasks_panel import LLMTasksDialog
-        dlg = LLMTasksDialog(self.repo, parent=self)
+        dlg = LLMTasksDialog(self.repo, parent=self, task_queue=self.llm_queue)
         dlg.suggestions_reapplied.connect(self._on_llm_suggestions_added)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
 
     def action_llm_suggest_for_project(self, pid: int | None = None) -> None:
@@ -1089,67 +1124,87 @@ class ProjectsMixin:
         if not confirm(self, "确认删除", "\n".join(lines), yes="删除", danger=True):
             return
 
-        # 逐个删除（task #37：仓储文件进回收站；失败收集后统一汇报）
+        # 逐项回收成功后才移除记录，失败项目及失败项保留供重试。
         delete_failures: list[str] = []
         permanently_deleted: list[str] = []
-        for pid in selected_ids:
+        preserved_storage: list[str] = []
+        removed_projects = 0
+        retained_projects = 0
+        removed_files = 0
+        failed_files = 0
+        for pid in dict.fromkeys(selected_ids):
             p = self.repo.get_project(pid)
             if not p:
                 continue
 
-            files = self.repo.list_files(pid)  # type: ignore[arg-type]
-            copy_files = [f for f in files if f.is_relative]
-
-            # 删除仓储文件
-            if copy_files:
-                for f in copy_files:
-                    try:
-                        if move_to_trash(self.library.resolve(f.path, True)) == "deleted":
-                            permanently_deleted.append(Path(f.path).name)
-                    except OSError as e:
-                        delete_failures.append(f"{Path(f.path).name}：{e}")
-                pdir = self.library.project_dir(pid)  # type: ignore[arg-type]
+            result = remove_file_records(self.repo, self.library, self.repo.list_files(pid), move_to_trash)
+            removed_files += len(result.removed_ids)
+            failed_files += len(result.failed_ids)
+            delete_failures.extend(result.errors)
+            permanently_deleted.extend(result.permanent_deletions)
+            project_failed = bool(result.errors)
+            # 不创建仓储目录，不递归回收未登记内容；仅清理确实为空的目录。
+            pdir = (self.library.root / f"project_{pid}").absolute()
+            stage = "检查项目仓储目录"
+            try:
+                if pdir.exists():
+                    children = list(pdir.iterdir())
+                    if children:
+                        preserved_storage.append(
+                            f"项目 ID：{pid}；名称：{p.title}\n保留仓储目录：{pdir}\n"
+                            "未登记内容及残留文件、子目录均未递归删除：\n"
+                            + "\n".join(str(child.absolute()) for child in children)
+                        )
+                    else:
+                        stage = "移除空仓储目录"
+                        pdir.rmdir()
+            except Exception as exc:
+                project_failed = True
+                delete_failures.append(deletion_error(
+                    f"项目 ID：{pid}；名称：{p.title}", pdir, "仅清理空目录", stage, exc,
+                    outcome=f"项目记录保留，可排除故障后重试；已成功移除的文件记录保持。实际目录：{pdir}",
+                ))
+            if not project_failed:
                 try:
-                    # 目录里可能还有未登记的残留（如旧封面快照），一并进回收站
-                    registered = {self.library.resolve(f.path, True) for f in copy_files}
-                    for child in pdir.iterdir():
-                        if child in registered:
-                            continue  # 已失败的文件不再次删除或重复报告
-                        if child.is_file():
-                            try:
-                                if move_to_trash(child) == "deleted":
-                                    permanently_deleted.append(child.name)
-                            except OSError as e:
-                                delete_failures.append(f"{child.name}：{e}")
-                    pdir.rmdir()
-                except OSError:
-                    logger.warning("项目目录未能清理：%s", pdir, exc_info=True)
-            self.repo.delete_project(pid)
+                    self.repo.delete_project(pid)
+                    removed_projects += 1
+                except Exception as exc:
+                    project_failed = True
+                    note = rollback_deletion(self.repo)
+                    delete_failures.append(deletion_error(
+                        f"项目 ID：{pid}；名称：{p.title}", pdir, f"数据库 projects 记录 ID：{pid}",
+                        "删除项目数据库记录", exc,
+                        outcome="项目记录保留，可重试删除；已成功移除的文件记录保持。" + note,
+                    ))
+            if project_failed:
+                retained_projects += 1
 
         self.refresh_projects()
-        self.statusBar().showMessage(f"已删除 {len(selected_ids)} 个项目", 3000)
-        if permanently_deleted:
-            delete_failures.append("回收站不可用，以下文件已永久删除：\n" + "\n".join(permanently_deleted))
+        summary = (f"已删除项目：{removed_projects} 个；保留项目：{retained_projects} 个。\n"
+                   f"已移除文件记录：{removed_files} 个；保留失败文件记录：{failed_files} 个。")
         if delete_failures:
-            warn(
-                self, "项目删除结果",
-                "项目已删除。以下磁盘操作失败或回退为永久删除，请查看明细。",
-                detailed="\n".join(delete_failures),
+            summary += "\n失败项及其项目已保留，可排除故障后重试；完整位置和原因请查看详细信息。"
+        if permanently_deleted:
+            summary += f"\n回收站不可用，{len(permanently_deleted)} 个仓储文件已永久删除。"
+        if preserved_storage:
+            summary += f"\n{len(preserved_storage)} 个仓储目录仍有内容，已原位保留，绝对路径请查看详细信息。"
+        self.statusBar().showMessage(f"已删除项目：{removed_projects} 个；保留项目：{retained_projects} 个", 5000)
+        if delete_failures or permanently_deleted or preserved_storage or removed_projects + retained_projects > 1:
+            (warn if delete_failures or permanently_deleted else info)(
+                self, "项目删除结果", summary,
+                detailed="\n\n".join(delete_failures + permanently_deleted + preserved_storage) or None,
             )
 
 
     def action_export_project(self, pid: int | None = None) -> None:
         """导出当前/指定项目到本地目录。支持单项目和批量导出。"""
         from ..exporter import ExportOptions, export_project
-        from ..utils import open_with_default_app
 
         # task #28 T2: 检查是否是多选导出
         selected_ids = self._selected_project_ids()
 
         # QAction.triggered 会传 bool(checked) 进来
         is_multi = len(selected_ids) > 1
-        is_explicit_single = isinstance(pid, int) and pid > 0
-
         if is_multi:
             # 批量导出模式
             self._export_batch(selected_ids)
@@ -1175,6 +1230,11 @@ class ProjectsMixin:
         opts = ExportOptions(
             target_root=dlg.target_root(),
             copy_link_files=dlg.copy_link_files(),
+            mode=dlg.mode(),
+            export_format=dlg.export_format(),
+            preserve_structure=dlg.preserve_structure(),
+            include_readme=dlg.include_readme(),
+            include_llm_history=dlg.include_llm_history(),
         )
 
         # task #36：DB 数据先在主线程快照，复制阶段放后台线程
@@ -1184,7 +1244,7 @@ class ProjectsMixin:
             def _cb(done, total, name):
                 if is_cancelled():
                     raise OperationCancelled()
-                progress_cb(done, total, f"正在复制（{done}/{total}）：{name}")
+                progress_cb(done, total, f"正在复制（{done}/{total}）：{name}" if total else name)
             return export_project(snap, self.library, project, opts, progress=_cb)
 
         def _on_done(result):
@@ -1203,7 +1263,6 @@ class ProjectsMixin:
     def _export_batch(self, selected_ids: list[int]) -> None:
         """批量导出多个项目（task #28 T2）。"""
         from ..exporter import ExportOptions, export_project
-        from ..utils import open_with_default_app
 
         # 收集项目信息
         projects_info: list[tuple[int, str, int]] = []
@@ -1252,40 +1311,45 @@ class ProjectsMixin:
                 if is_cancelled():
                     break
                 progress_cb(i, total_projects, f"正在导出：{title}")
+                def report(done, total, name):
+                    if is_cancelled():
+                        raise OperationCancelled()
+                    progress_cb(i, total_projects, f"{title} · {name}")
+
                 try:
                     results.append((
                         title,
-                        export_project(snap, self.library, project, opts, progress=None),
+                        export_project(snap, self.library, project, opts, progress=report),
                     ))
+                except OperationCancelled:
+                    break
                 except Exception as e:
-                    results.append((title, f"导出失败: {e}"))
-            progress_cb(total_projects, total_projects, "")
-            return {"results": results, "cancelled": is_cancelled()}
+                    results.append((title, f"项目 ID：{project.id}\n目标目录：{target_root}\n"
+                                           f"失败阶段：导出项目\n异常：{type(e).__name__}: {e}"))
+            progress_cb(len(results), total_projects, "")
+            return {"results": results, "pending": [s[0] for s in snapshots[len(results):]]}
 
         def _on_done(payload):
             # 记忆下次默认目录
             self.repo.set_setting("last_export_dir", str(target_root))
 
             results = payload["results"]
-            success_count = sum(1 for _, r in results if hasattr(r, 'n_files_copied'))
-            msg = f"批量导出完成：\n\n成功 {success_count}/{total_projects} 个项目\n\n"
-            if payload["cancelled"]:
-                msg = "（已取消，仅完成部分内容）\n\n" + msg
+            failed = sum(isinstance(result, str) for _, result in results)
+            partial = sum(bool(result.warnings) for _, result in results if not isinstance(result, str))
+            pending = payload["pending"]
+            title_text = "批量导出已取消" if pending else "批量导出完成"
+            msg = (f"完整导出 {len(results) - failed - partial} 个，有提示 {partial} 个，"
+                   f"失败 {failed} 个，取消未完成 {len(pending)} 个。\n导出位置：{target_root}")
+            details: list[str] = []
             for title, r in results:
-                if hasattr(r, 'n_files_copied'):
-                    msg += f"✓ {title}: {r.n_files_copied} 文件 → {r.project_dir.name}\n"
+                if isinstance(r, str):
+                    details.append(f"《{title}》导出失败\n{r}")
                 else:
-                    msg += f"✗ {title}: {r}\n"
-
-            box = QMessageBox(QMessageBox.Information, "批量导出完成", msg, parent=self)
-            btn_open = box.addButton("📂 打开导出目录", QMessageBox.AcceptRole)
-            box.addButton("关闭", QMessageBox.RejectRole)
-            box.exec()
-            if box.clickedButton() is btn_open:
-                try:
-                    open_with_default_app(target_root)
-                except Exception:
-                    logger.warning("打开导出目录失败: %s", target_root, exc_info=True)
+                    details.append(f"《{title}》→ {r.project_dir}\n复制 {r.n_files_copied} 个，"
+                                   f"仅引用 {r.n_files_referenced} 个，复制失败 {r.n_files_failed} 个。")
+                    details.extend(r.warnings)
+            details.extend(f"《{title}》取消未完成" for title in pending)
+            self._offer_export_folder(title_text, msg, target_root, "\n\n".join(details))
 
         run_with_progress(
             self, "批量导出", f"正在批量导出 {total_projects} 个项目…", _do,
@@ -1296,29 +1360,26 @@ class ProjectsMixin:
 
     def _show_export_result(self, result) -> None:
         """显示导出结果。"""
-        from ..utils import open_with_default_app
-
+        path = result.project_dir
+        folder = path if path.is_dir() else path.parent
         msg = (
-            f"导出成功：\n\n"
-            f"目录：{result.project_dir}\n"
+            f"导出位置：{path}\n"
             f"复制文件：{result.n_files_copied} 个\n"
-            f"仅记录（未复制）：{result.n_files_referenced} 个\n"
+            f"仅记录引用：{result.n_files_referenced} 个\n"
+            f"复制失败：{result.n_files_failed} 个"
         )
         if result.warnings:
-            msg += f"\n⚠️ 警告 {len(result.warnings)} 条：\n"
-            msg += "\n".join(f"- {w}" for w in result.warnings[:5])
-            if len(result.warnings) > 5:
-                msg += f"\n…（共 {len(result.warnings)} 条，详情见导出包内 README.md）"
+            msg += f"\n展开详情可查看全部 {len(result.warnings)} 条提示。"
+        self._offer_export_folder("导出完成（有提示）" if result.warnings else "导出完成",
+                                  msg, folder, "\n\n".join(result.warnings))
 
-        box = QMessageBox(QMessageBox.Information, "导出完成", msg, parent=self)
-        btn_open = box.addButton("📂 打开导出目录", QMessageBox.AcceptRole)
-        box.addButton("关闭", QMessageBox.RejectRole)
-        box.exec()
-        if box.clickedButton() is btn_open:
+    def _offer_export_folder(self, title: str, message: str, folder: Path, details: str) -> None:
+        """让单项和批量结果都能展开完整详情并打开实际输出目录。"""
+        if confirm(self, title, message, yes="打开导出目录", no="关闭", detailed=details):
             try:
-                open_with_default_app(result.project_dir)
-            except Exception:
-                logger.warning("打开导出目录失败: %s", result.project_dir, exc_info=True)
+                open_with_default_app(folder)
+            except OSError as exc:
+                warn(self, "无法打开导出目录", str(folder), detailed=f"{type(exc).__name__}: {exc}")
 
 
     def _select_project_by_id(self, pid: int) -> None:
