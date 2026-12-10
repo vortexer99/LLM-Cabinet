@@ -90,7 +90,7 @@ git push origin v0.2.0
 成功后：
 
 - **Releases** 页出现新条目 `LLM Cabinet v0.2.0`，挂着 `LLM Cabinet-0.2.0.exe`
-- 自动生成的 release notes 包含本次 tag 与上次 tag 之间的所有 commit / PR 标题
+- Release 正文取自 `CHANGELOG.md` 中与 tag 匹配的版本条目，并附上 GitHub 自动生成的发布记录。缺少对应条目时流水线会报错。
 
 如果发现 release notes 自动总结不够好，可以手动到 Releases 页编辑补充内容；
 exe 不会受影响。

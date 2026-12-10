@@ -475,10 +475,12 @@ class MainWindow(
         # DnD helper（网格视图）
         self._proj_dnd = ProjectViewDnD(self.proj_view, ProjectModel.RoleId)
         self._proj_dnd.files_dropped_on_item.connect(self._on_dropped_on_project)
+        self._proj_dnd.web_image_dropped.connect(self._on_web_image_dropped)
         self._proj_dnd.drag_hover_changed.connect(self._on_drag_hover_changed)
         # DnD helper（列表视图）
         self._proj_table_dnd = ProjectViewDnD(self.proj_table, ProjectModel.RoleId)
         self._proj_table_dnd.files_dropped_on_item.connect(self._on_dropped_on_project)
+        self._proj_table_dnd.web_image_dropped.connect(self._on_web_image_dropped)
 
         # 切换器
         self.view_stack = QStackedWidget()

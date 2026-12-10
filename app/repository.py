@@ -511,11 +511,12 @@ class Repository:
         self.conn.execute("DELETE FROM projects WHERE id=?", (pid,))
         self.conn.commit()
 
-    def touch_project(self, pid: int) -> None:
+    def touch_project(self, pid: int, *, commit: bool = True) -> None:
         self.conn.execute(
             "UPDATE projects SET updated_at=datetime('now') WHERE id=?", (pid,)
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     # ------------------------------------------------------------------ tags
     def all_tags(self) -> list[str]:
@@ -1477,13 +1478,14 @@ class Repository:
         row = self.conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
         return self._row_to_file(row) if row else None
 
-    def add_file(self, f: FileItem) -> int:
+    def add_file(self, f: FileItem, *, commit: bool = True) -> int:
         cur = self.conn.execute(
             """INSERT INTO files(project_id, path, is_relative, label, kind, ord, subfolder, origin)
                VALUES(?,?,?,?,?,?,?,?)""",
             (f.project_id, f.path, int(f.is_relative), f.label, f.kind, f.ord, f.subfolder, f.origin),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return cur.lastrowid  # type: ignore[return-value]
 
     def update_file(self, f: FileItem) -> None:

@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
 )
 
 from .palette import current as _current_palette
+from .dnd import extract_local_paths
+from .web_image_drop import accepts_project_drop, web_image_from_mime
 
 
 class ClickableLabel(QLabel):
@@ -163,6 +165,7 @@ class DropZone(QLabel):
     """
 
     dropped = Signal(list)  # list[str]
+    web_image_dropped = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -201,28 +204,28 @@ class DropZone(QLabel):
 
     # ---- 拖放事件 ----
     def dragEnterEvent(self, ev):
-        if ev.mimeData().hasUrls():
+        if accepts_project_drop(ev.mimeData()):
             ev.acceptProposedAction()
             self.set_active(True)
 
     def dragMoveEvent(self, ev):
-        if ev.mimeData().hasUrls():
+        if accepts_project_drop(ev.mimeData()):
             ev.acceptProposedAction()
 
     def dragLeaveEvent(self, _ev):
         self.set_active(False)
 
     def dropEvent(self, ev):
-        if not ev.mimeData().hasUrls():
+        mime = ev.mimeData()
+        if not accepts_project_drop(mime):
             return
-        paths: list[str] = []
-        for url in ev.mimeData().urls():
-            if url.isLocalFile():
-                paths.append(url.toLocalFile())
+        paths = extract_local_paths(mime)
         self.set_active(False)
         ev.acceptProposedAction()
         if paths:
             self.dropped.emit(paths)
+        else:
+            self.web_image_dropped.emit(web_image_from_mime(mime))
 
 
 class NoElideDelegate(QStyledItemDelegate):

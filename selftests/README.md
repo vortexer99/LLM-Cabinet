@@ -189,6 +189,7 @@ with closing_repos(repo_a, repo_b):
 - `gui_preview_focus.py`：放大／全屏／Esc、键盘和双击、恢复分栏、关闭持久化及合成视频播放连续性；需要 ffmpeg 生成临时视频。
 - `gui_auto_select_first_file.py`：首文件设置、排序／过滤、空项目、多选、同项目刷新、自动播放和库隔离。
 - `gui_search_popup_dismiss.py`：补全弹层外部点击／焦点／Esc 关闭、候选点击与键盘选择、侧栏填入后的清空按钮。
+- `gui_web_image_drop.py`：使用临时库和本地 HTTP 服务模拟网页拖图，验证新建项目、卡片和项目行追加、树形／平铺文件列表的落点目录、取消下载、失败回滚及本地文件拖放。
 
 ## 不接入 CI 的原因
 

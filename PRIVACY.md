@@ -2,7 +2,7 @@
 
 > 简体中文版本：[PRIVACY.zh-CN.md](PRIVACY.zh-CN.md)
 
-Last updated: 2026-11-16
+Last updated: 2026-12-10
 
 LLM Cabinet is a **local desktop application**. This document explains what the app stores on your machine, and what data leaves your machine when you use the *"LLM metadata suggestion"* feature.
 
@@ -35,7 +35,7 @@ The following data lives **only on your local disk** and is never proactively up
 
 ## 2. Network requests — only in these scenarios
 
-The app makes **no network requests at startup**. HTTPS requests are made to the **third-party LLM providers you yourself configured** under the following conditions:
+The app makes **no network requests at startup**. Model features contact the third-party LLM provider you configure. Dragging a browser image link can contact the image host.
 
 ### 2.1 "🔌 Test Connection"
 - Target: `{base_url}/models` (for OpenAI-compatible providers) or Gemini's `/models?key=…`
@@ -71,11 +71,15 @@ The app supports four providers — **each one uses your own account and your ow
 
 Once data leaves your machine it is governed by **that provider's own privacy policy and data retention rules**. The author of this app cannot control or revoke that data. Please read the provider's terms before use, and **avoid sending sensitive/confidential material as reference files**.
 
+### 2.4 Dragging images from a browser
+
+Cabinet saves the image locally when the browser supplies its contents. If the browser supplies only a network image URL, Cabinet requests that URL over HTTP(S) and follows redirects. The destination receives the requested URL and the client's IP address. Cabinet records the source page and image URLs supplied by the browser, including query parameters, in the file note. Project exports include these notes. A model request can also include them in the file listing.
+
 ---
 
 ## 3. Your controls
 
-- **Fully offline**: don't configure any LLM provider in Settings → the app will never make network requests
+- **Fully offline use** is available by leaving model providers unconfigured and importing images from local files.
 - **Per-field isolation**: in Settings → Fields, uncheck "LLM Suggest" on a field → that field will not be requested for suggestion (its current value is still sent as context)
 - **Hidden fields**: in older versions, "Visible = No" excluded a field from LLM context entirely. The current version decouples them — "Visible" only controls the list view, and **all fields go into the prompt**. If you do not want a field's value sent, leave it blank or clear it before triggering LLM
 - **Reference file granularity**: every trigger lets you tick which files to include
@@ -106,7 +110,6 @@ An export bundle is a plain directory containing:
 - "Phone home" via update checks
 - Bundle ads, tracking SDKs, or third-party analytics
 - Sync any data across devices
-- Call any network service other than the LLM providers above
 
 ---
 

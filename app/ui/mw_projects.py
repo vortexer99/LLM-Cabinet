@@ -1385,7 +1385,9 @@ class ProjectsMixin:
     def _select_project_by_id(self, pid: int) -> None:
         idx = self.proj_model.index_of_id(pid)
         if idx.isValid():
-            self.proj_view.setCurrentIndex(idx)
+            self.proj_view.selectionModel().setCurrentIndex(
+                idx, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
+            )
 
 
     def _project_context_menu(self, pos) -> None:

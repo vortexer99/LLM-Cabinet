@@ -65,7 +65,8 @@ class ApiPageMixin:
         title.setProperty("h1", True)
         outer.addWidget(title)
 
-        tip = QLabel("配置 API Key 后，即可在项目元数据编辑或右键菜单中调用 LLM 生成字段建议。")
+        tip = QLabel("v0.8.0 是最后一个支持内置 LLM 调用的版本。本版仍可配置 API Key，"
+                     "在项目编辑器或右键菜单中生成字段建议。后续版本请在外部 AI 助手中配置模型和密钥。")
         tip.setProperty("hint", True)
         tip.setWordWrap(True)
         outer.addWidget(tip)

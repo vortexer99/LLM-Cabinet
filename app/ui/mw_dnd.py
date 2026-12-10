@@ -90,6 +90,7 @@ from .search_completion import SearchBoxKeyFilter, SearchCompletionPopup, curren
 from .settings import SettingsDialog
 from .storage_cleanup import recycle_sources_with_progress
 from .workers import ExportSnapshotRepo, run_with_progress
+from .web_image_drop import WebImageDrop, accepts_project_drop, read_web_image, store_web_image
 
 logger = logging.getLogger("llm_cabinet.ui")
 
@@ -112,6 +113,7 @@ class DnDMixin:
 
         # DropZone 信号
         self.drop_zone.dropped.connect(self._on_dropzone_dropped)
+        self.drop_zone.web_image_dropped.connect(self._on_web_image_dropped)
 
         # 拖动时高亮项目卡片
         self._drag_hover_pid: int | None = None
@@ -130,7 +132,7 @@ class DnDMixin:
             return super().eventFilter(obj, ev)
         if et == QEvent.DragEnter:
             md = ev.mimeData() if hasattr(ev, "mimeData") else None
-            if md and md.hasUrls():
+            if md and accepts_project_drop(md):
                 self._show_drop_zone()
         elif et == QEvent.Drop:
             # 任何位置完成 drop 都隐藏
@@ -143,13 +145,13 @@ class DnDMixin:
 
 
     def dragEnterEvent(self, ev):
-        if ev.mimeData().hasUrls():
+        if accepts_project_drop(ev.mimeData()):
             ev.acceptProposedAction()
             self._show_drop_zone()
 
 
     def dragMoveEvent(self, ev):
-        if ev.mimeData().hasUrls():
+        if accepts_project_drop(ev.mimeData()):
             ev.acceptProposedAction()
 
 
@@ -324,6 +326,68 @@ class DnDMixin:
             self._drop_create_project(files, source_paths=paths)
         finally:
             self._drop_busy = False
+
+
+    def _on_web_image_dropped(self, drop: WebImageDrop, pid: int | None = None, subfolder: str = "") -> None:
+        """松手时确定目标项目和逻辑目录，后台读取图片后在主线程入库。"""
+        if self._drop_busy:
+            return
+        self._hide_drop_zone()
+        self._drop_busy = True
+        started = False
+        try:
+            if pid is None:
+                title, ok = QInputDialog.getText(
+                    self, "新建项目", "网页图片将保存到项目仓库。请输入项目标题：", text=drop.name,
+                )
+                if not ok:
+                    return
+                project = Project(title=title.strip() or drop.name, storage_mode="copy")
+            else:
+                project = self.repo.get_project(pid)
+                if project is None:
+                    self.statusBar().showMessage(f"目标项目 {pid} 已不存在", 4000)
+                    return
+
+            def failed(message: str) -> None:
+                self._drop_busy = False
+                warn(self, "网页图片导入失败", f"未能将图片保存到「{project.title}」。",
+                     detailed=f"来源：{drop.source}\n目标项目：{project.title}（{pid or '新项目'}）\n{message}")
+
+            def cancelled() -> None:
+                self._drop_busy = False
+                self.statusBar().showMessage("已取消网页图片导入", 4000)
+
+            def done(result: tuple[str, bytes]) -> None:
+                # 读取完成和主线程收到完成信号之间，用户仍可能点击取消。
+                if worker.is_cancelled():
+                    cancelled()
+                    return
+                self._drop_busy = False
+                filename, data = result
+                try:
+                    store_web_image(self.repo, self.library, project, filename, data, subfolder,
+                                    file_note=drop.file_note)
+                except Exception as exc:
+                    failed(f"{type(exc).__name__}: {exc}")
+                    return
+                if pid is None:
+                    self._finish_dropped_project(project, added=1, total=1)
+                else:
+                    self.refresh_projects()
+                    self._select_project_by_id(pid)
+                    self.statusBar().showMessage(f"已将「{filename}」加入「{project.title}」", 4000)
+
+            worker = run_with_progress(
+                self, "导入网页图片", "正在读取并验证图片…",
+                lambda _progress, is_cancelled: read_web_image(drop, is_cancelled),
+                on_done=done, on_error=lambda msg: failed(f"阶段：读取并验证图片\n原因：{msg}"),
+                on_cancel=cancelled,
+            )
+            started = True
+        finally:
+            if not started:
+                self._drop_busy = False
 
 
     def _create_empty_project(self, title: str) -> None:
@@ -695,6 +759,11 @@ class DnDMixin:
         pid = self.repo.save_project(p)
         p.id = pid
         added = self._import_files(p, files, ask_label=False, storage=storage)
+        self._finish_dropped_project(p, added, len(files))
+
+
+    def _finish_dropped_project(self, p: Project, added: int, total: int) -> None:
+        """按库偏好设置封面，刷新并选中新项目。"""
         # 拖放合并新项目与文件夹/ZIP 导入使用同一库级封面策略。
         from ..import_preferences import apply_import_auto_cover
         try:
@@ -703,7 +772,7 @@ class DnDMixin:
             logging.exception("导入新项目后自动设置封面失败")
             warn(self, "自动封面失败", f"项目和文件已导入，但封面未能设置：{exc}")
         self.refresh_projects()
-        self._select_project_by_id(pid)
+        self._select_project_by_id(p.id)
         self.statusBar().showMessage(
-            f"新建项目「{title}」并加入 {added} / {len(files)} 个文件", 4000
+            f"新建项目「{p.title}」并加入 {added} / {total} 个文件", 4000
         )

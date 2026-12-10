@@ -8,11 +8,22 @@ schema 变化的发布需要在条目里显式标注 `📦 schema vX → vY` 并
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
+**v0.8.0 是最后一个支持内置 LLM 调用的版本。** 本版仍提供 API Key 设置、元数据建议、库字段设计助手和任务队列。依赖这些功能的用户可以保留本版，升级到后续版本前请先完成队列中的任务。本次升级沿用 schema v8，保留项目、字段值、建议和历史任务。
+
+后续版本由外部 AI 助手管理模型和凭据。目前有 Cabinet 源码及 Python 环境即可通过 Skill + CLI 查询和编辑项目，已有 MCP 客户端也可继续使用。外部助手提交待审建议的功能仍在规划中。
+
+**v0.8.0 is the last release that supports built-in LLM calls.** Metadata suggestions, the library field design assistant, API key settings and the task queue remain available in this version. Finish queued jobs before a later upgrade. External assistants can already access a library through the Skill and CLI or an existing MCP integration.
+
 ### Added
 - 工具栏增加「放大文件区」，可在同一窗口左侧切换项目、右侧查看更宽更高的文件列表，同时继续预览。各库记住调整后的布局，点击「还原布局」可恢复放大前的分栏。新库默认加宽右栏。
 - 空库可以从文件、文件夹或空白项目开始。此时工具栏「添加文件」和 Ctrl+I 都能直接选择第一批文件。
+- 浏览器拖入的图片会在「文件说明」记录图片直链及浏览器提供的来源网页；仅有图像数据时标记为浏览器拖入。
+- 支持从浏览器拖入图片：拖到新建区可创建项目，拖到项目卡片、项目行或当前项目的文件列表可直接添加文件，拖到文件夹则归入该目录。图片保存到项目仓库。
 
 ### Fixed
+- 修饰键组合筛选标签后，程序跳转到指定项目时会同步选区、详情和项目标签。
 - 搜索过程中停顿会更新当前这条历史，保留最终表达式和此前执行过的查询。
 - 工具菜单可分别选择 ZIP 或目录项目包。Ctrl+Shift+I 选择 ZIP，Ctrl+I 添加文件。取消选择即结束。
 - 普通目录导入保留根目录文件及 `files/` 子目录层级。损坏的 ZIP 会显示失败原因，清单缺件会列出具体记录。逐个确认自定义字段时可取消整批导入。
@@ -36,6 +47,7 @@ schema 变化的发布需要在条目里显式标注 `📦 schema vX → vY` 并
 - 长搜索表达式不会再挤占预览区。语法错误会持续显示出错位置，并标明列表保留的是上一次结果。零命中时可在项目区直接清除筛选。
 - 编辑项目时，点击「保存」会一起提交字段值和建议审阅决定。取消编辑会保留原字段及待审建议。
 - F2 根据焦点编辑项目、文件说明或项目内的文件夹名。文件右键菜单注明 Shift+F2 用于更改磁盘文件名。
+- 网页图片链接通过 `?f=SD260.png` 指定文件名时，新建项目和追加文件均使用该名称，扩展名按实际图片格式确定。
 - 修复搜索补全列表弹出时打断输入的问题。候选显示期间可继续打字、退格和使用中文输入法。
 
 ## [0.7.2] - 2026-11-20
@@ -386,7 +398,8 @@ schema 变化的发布需要在条目里显式标注 `📦 schema vX → vY` 并
 
 📦 schema v1 — 初始 schema。
 
-[Unreleased]: https://github.com/vortexer99/llm-cabinet/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/vortexer99/llm-cabinet/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/vortexer99/llm-cabinet/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/vortexer99/llm-cabinet/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/vortexer99/llm-cabinet/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/vortexer99/llm-cabinet/compare/v0.6.0...v0.7.0

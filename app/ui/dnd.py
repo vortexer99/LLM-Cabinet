@@ -15,6 +15,8 @@ from PySide6.QtCore import QEvent, QMimeData, QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import QTreeWidget
 
+from .web_image_drop import accepts_project_drop, web_image_from_mime
+
 DEBUG = os.environ.get("LLMCABINET_DND_DEBUG") == "1"
 PROJECT_IDS_MIME = "application/x-llmcabinet-project-ids"
 FILE_PATH_ROLE = Qt.UserRole + 4
@@ -55,6 +57,7 @@ def decode_project_ids(mime) -> list[int]:
 
 class ProjectViewDnD(QObject):
     files_dropped_on_item = Signal(int, list)
+    web_image_dropped = Signal(object, int)
     drag_hover_changed = Signal(object)  # int | None
 
     def __init__(self, view, role_id: int):
@@ -99,14 +102,14 @@ class ProjectViewDnD(QObject):
         _log(f"proj/{target} {et}")
 
         if et == QEvent.DragEnter:
-            if ev.mimeData().hasUrls():
+            if accepts_project_drop(ev.mimeData()):
                 ev.acceptProposedAction()
             else:
                 ev.ignore()
             return True
 
         if et == QEvent.DragMove:
-            if not ev.mimeData().hasUrls():
+            if not accepts_project_drop(ev.mimeData()):
                 ev.ignore()
                 return True
             pid = self._pid_at_event(ev)
@@ -119,7 +122,7 @@ class ProjectViewDnD(QObject):
             return False
 
         if et == QEvent.Drop:
-            if not ev.mimeData().hasUrls():
+            if not accepts_project_drop(ev.mimeData()):
                 ev.ignore()
                 return True
             paths = extract_local_paths(ev.mimeData())
@@ -129,6 +132,8 @@ class ProjectViewDnD(QObject):
             ev.acceptProposedAction()
             if pid is not None and paths:
                 self.files_dropped_on_item.emit(int(pid), paths)
+            elif pid is not None:
+                self.web_image_dropped.emit(web_image_from_mime(ev.mimeData()), int(pid))
             # 落在空白区直接吞掉（不创建项目，用户应拖到下方 DropZone）
             return True
 
@@ -162,6 +167,7 @@ class ProjectFileTree(QTreeWidget):
 
 class FilesTableDnD(QObject):
     files_dropped = Signal(list)
+    web_image_dropped = Signal(object, str)
     files_moved = Signal(list, str, object, bool)  # file_ids, target_subfolder, target_file_id, before
 
     def __init__(self, table: ProjectFileTree):
@@ -206,18 +212,21 @@ class FilesTableDnD(QObject):
             if internal and self.table.dragged_file_ids:
                 ev.setDropAction(Qt.CopyAction)
                 ev.accept()
-            elif not internal and ev.mimeData().hasUrls():
+            elif not internal and accepts_project_drop(ev.mimeData()):
                 ev.acceptProposedAction()
             else:
                 ev.ignore()
             return True
         if et == QEvent.Drop:
-            if not internal and ev.mimeData().hasUrls():
+            if not internal and accepts_project_drop(ev.mimeData()):
                 paths = extract_local_paths(ev.mimeData())
                 _log(f"files drop paths={len(paths)}")
                 ev.acceptProposedAction()
                 if paths:
                     self.files_dropped.emit(paths)
+                else:
+                    item = self.table.itemAt(ev.position().toPoint())
+                    self.web_image_dropped.emit(web_image_from_mime(ev.mimeData()), self._subfolder_for_item(item))
                 return True
 
             if not internal or not self.table.dragged_file_ids:

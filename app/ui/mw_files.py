@@ -251,6 +251,9 @@ class FilesPanelMixin:
         self.tbl_files.setHeaderLabels([c.label for c in FILES_COLUMNS])
         self._files_dnd = FilesTableDnD(self.tbl_files)
         self._files_dnd.files_dropped.connect(self._on_dropped_on_files_table)
+        self._files_dnd.web_image_dropped.connect(
+            lambda drop, folder: self._on_web_image_dropped(drop, self._current_project_id, folder)
+        )
         self._files_dnd.files_moved.connect(self._on_files_moved)
         h = self.tbl_files.header()
         # 所有列都 Interactive：允许用户自由拖宽
